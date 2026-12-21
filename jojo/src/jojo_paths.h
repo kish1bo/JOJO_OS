@@ -22,6 +22,10 @@ namespace JojoPaths {
         return modulesDirectory() / "installed";
     }
 
+    inline std::filesystem::path installedPackageRepositoryDirectory() {
+        return modulesDirectory() / "package_repo";
+    }
+
     inline std::filesystem::path moduleRepositoryDirectory() {
         return modulesDirectory() / "repository";
     }

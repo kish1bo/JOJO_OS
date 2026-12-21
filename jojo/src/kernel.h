@@ -91,6 +91,9 @@ private:
 public:
     Kernel();
     ~Kernel();
+    std::vector<std::string> installedPackageNames() const;
+    bool isModuleLoaded(const std::string& name) const;
+    bool unloadModulePublic(const std::string& name);
     bool addUser(const std::string& username, const std::string& password, bool isAdmin = false);
     void loadUsers();
     bool saveUsers();

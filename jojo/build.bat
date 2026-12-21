@@ -10,7 +10,7 @@ if errorlevel 1 (
 
 REM Compile
 if not exist build mkdir build
-g++ -std=c++17 -Wall -Wextra -O2 -static -static-libgcc -static-libstdc++ src\main.cpp src\kernel.cpp src\console.cpp src\filesystem.cpp src\nano.cpp src\script.cpp src\network_monitor.cpp src\instalator_tool.cpp src\sysctl.cpp -o build\jojo.exe
+g++ -std=c++17 -Wall -Wextra -O2 -static -static-libgcc -static-libstdc++ src\main.cpp src\kernel.cpp src\console.cpp src\filesystem.cpp src\nano.cpp src\script.cpp src\network_monitor.cpp src\instalator_tool.cpp src\sysctl.cpp -o build\jojo.exe -lbcrypt
 if errorlevel 1 (
 	echo Build failed.
 	exit /b 1

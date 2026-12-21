@@ -1,5 +1,5 @@
 module hello
-version 1.0.0
+version 1.0
 description A small example module that demonstrates executable JOJO module scripts.
 command greet Print a greeting with an optional name.
 run echo "Hello from JOJO, $MODULE_ARG_1"

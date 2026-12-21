@@ -9,11 +9,14 @@
 #include <chrono>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <sstream>
+#include <iomanip>
 #include <cctype>
 #include <functional>
 #ifdef _WIN32
 #include <windows.h>
+#include <bcrypt.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -24,6 +27,7 @@ struct PackageInfo {
     std::string url;
     std::string description;
     std::string entry;
+    std::string sha256;
 };
 
 static fs::path packageDataDirectory() {
@@ -32,6 +36,36 @@ static fs::path packageDataDirectory() {
 
 static bool downloadFile(const std::string& url, const fs::path& targetPath);
 static std::string toLower(const std::string& value);
+
+static bool isValidPackageNameValue(const std::string& value) {
+    if (value.empty() ||
+        !((value.front() >= 'a' && value.front() <= 'z') ||
+          (value.front() >= '0' && value.front() <= '9'))) return false;
+    for (unsigned char character : value) {
+        if ((character >= 'a' && character <= 'z') ||
+            (character >= '0' && character <= '9') ||
+            character == '.' || character == '_' || character == '-') {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool isValidPackageVersionValue(const std::string& value) {
+    if (value.empty() ||
+        !((value.front() >= 'a' && value.front() <= 'z') ||
+          (value.front() >= '0' && value.front() <= '9'))) return false;
+    for (unsigned char character : value) {
+        if ((character >= 'a' && character <= 'z') ||
+            (character >= '0' && character <= '9') ||
+            character == '.' || character == '_' || character == '-') {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
 
 static std::string trim(const std::string& value) {
     size_t start = 0;
@@ -144,6 +178,7 @@ static bool parsePackageIndex(const std::string& content, std::vector<PackageInf
         pkg.url = object["url"];
         pkg.description = object["description"];
         pkg.entry = object["entry"];
+        pkg.sha256 = object["sha256"];
         if (pkg.name.empty() || pkg.version.empty() || pkg.url.empty()) return false;
         packages.push_back(pkg);
         if (!skipWhitespace(content, pos)) {
@@ -220,6 +255,10 @@ static std::vector<PackageInfo> loadPackageIndex() {
         for (auto& package : packages) {
             if (package.url.find("://") == std::string::npos) {
                 package.url = "file://" + (packageDataDirectory() / package.url).string();
+            } else if (package.url.rfind("file://./", 0) == 0 ||
+                       package.url.rfind("file://.\\", 0) == 0) {
+                const std::string relativePath = package.url.substr(9);
+                package.url = "file://" + (packageDataDirectory() / relativePath).string();
             }
         }
     }
@@ -236,32 +275,44 @@ static std::vector<PackageInfo> loadPackageIndex() {
 
 static std::vector<std::string> loadInstalledPackages() {
     std::vector<std::string> installed;
-    fs::path installedPath = JojoPaths::installedModulesDirectory() / "installed_modules.txt";
-    std::ifstream in(installedPath);
-    if (!in) {
-        return installed;
-    }
-    std::string line;
-    while (std::getline(in, line)) {
-        line = trim(line);
-        if (!line.empty()) {
-            installed.push_back(line);
+    std::set<std::string> seen;
+    const fs::path installedDirectory = JojoPaths::installedModulesDirectory();
+    const std::vector<fs::path> installedPaths = {
+        installedDirectory / "installed_packages.txt",
+        installedDirectory / "installed_modules.txt"
+    };
+    for (const auto& installedPath : installedPaths) {
+        std::ifstream in(installedPath);
+        if (!in) continue;
+        std::string line;
+        while (std::getline(in, line)) {
+            line = trim(line);
+            if (line.empty() || line[0] == '#') continue;
+            const std::string normalized = toLower(line);
+            if (seen.insert(normalized).second) {
+                installed.push_back(normalized);
+            }
         }
     }
     return installed;
 }
 
 static bool saveInstalledPackages(const std::vector<std::string>& installed) {
-    fs::path installedPath = JojoPaths::installedModulesDirectory() / "installed_modules.txt";
+    const fs::path installedDirectory = JojoPaths::installedModulesDirectory();
     std::error_code error;
-    fs::create_directories(installedPath.parent_path(), error);
+    fs::create_directories(installedDirectory, error);
     if (error) return false;
-    std::ofstream out(installedPath, std::ios::trunc);
-    if (!out) {
-        return false;
-    }
-    for (const auto& item : installed) {
-        out << item << "\n";
+    const std::vector<fs::path> installedPaths = {
+        installedDirectory / "installed_packages.txt",
+        installedDirectory / "installed_modules.txt"
+    };
+    for (const auto& installedPath : installedPaths) {
+        std::ofstream out(installedPath, std::ios::trunc);
+        if (!out) return false;
+        for (const auto& item : installed) {
+            out << item << "\n";
+        }
+        if (!out) return false;
     }
     return true;
 }
@@ -381,6 +432,89 @@ static std::string filenameFromUrl(const std::string& url, const std::string& na
         return safe;
     };
     return safePart(name) + "-" + safePart(version) + ".pkg";
+}
+
+static std::string parseModuleNameFromPackage(const fs::path& packagePath) {
+    std::ifstream input(packagePath);
+    if (!input) return {};
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const auto last = line.find_last_not_of(" \t\r\n");
+        line = line.substr(first, last - first + 1);
+        if (line.rfind("module ", 0) == 0) return toLower(trim(line.substr(7)));
+    }
+    return {};
+}
+
+static bool computeSha256(const fs::path& path, std::string& digest) {
+#ifdef _WIN32
+    struct HashHandles {
+        BCRYPT_ALG_HANDLE algorithm = nullptr;
+        BCRYPT_HASH_HANDLE hash = nullptr;
+        ~HashHandles() {
+            if (hash) BCryptDestroyHash(hash);
+            if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+        }
+    } handles;
+    if (BCryptOpenAlgorithmProvider(&handles.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
+        return false;
+    }
+
+    ULONG objectLength = 0;
+    ULONG hashLength = 0;
+    ULONG resultLength = 0;
+    if (BCryptGetProperty(handles.algorithm, BCRYPT_OBJECT_LENGTH,
+            reinterpret_cast<PUCHAR>(&objectLength), sizeof(objectLength), &resultLength, 0) != 0 ||
+        BCryptGetProperty(handles.algorithm, BCRYPT_HASH_LENGTH,
+            reinterpret_cast<PUCHAR>(&hashLength), sizeof(hashLength), &resultLength, 0) != 0 ||
+        hashLength != 32) {
+        return false;
+    }
+
+    std::vector<UCHAR> hashObject(objectLength);
+    std::vector<UCHAR> hashBytes(hashLength);
+    if (BCryptCreateHash(handles.algorithm, &handles.hash, hashObject.data(), objectLength,
+            nullptr, 0, 0) != 0) {
+        return false;
+    }
+
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return false;
+    std::vector<UCHAR> buffer(64 * 1024);
+    while (input) {
+        input.read(reinterpret_cast<char*>(buffer.data()),
+            static_cast<std::streamsize>(buffer.size()));
+        const auto count = input.gcount();
+        if (count > 0 && BCryptHashData(handles.hash, buffer.data(),
+                static_cast<ULONG>(count), 0) != 0) {
+            return false;
+        }
+    }
+    if (input.bad() ||
+        BCryptFinishHash(handles.hash, hashBytes.data(), hashLength, 0) != 0) {
+        return false;
+    }
+
+    std::ostringstream encoded;
+    encoded << std::hex << std::setfill('0');
+    for (const UCHAR byte : hashBytes) {
+        encoded << std::setw(2) << static_cast<unsigned int>(byte);
+    }
+    digest = encoded.str();
+    return true;
+#else
+    (void)path;
+    (void)digest;
+    return false;
+#endif
+}
+
+static bool matchesSha256(const fs::path& path, const std::string& expected) {
+    std::string actual;
+    if (!computeSha256(path, actual)) return false;
+    return toLower(actual) == toLower(expected);
 }
 
 void InstalatorTool::listAvailable() const {
@@ -566,26 +700,19 @@ void InstalatorTool::install(const std::vector<std::string>& args) {
             return;
         }
     }
+    if (!isValidPackageNameValue(selected->name) || !isValidPackageVersionValue(selected->version)) {
+        Console::errormsg("INVALID_PACKAGE", "Package name or version contains unsafe characters.");
+        return;
+    }
     const std::string packageName = toLower(selected->name);
     auto installed = loadInstalledPackages();
     if (isAlreadyInstalled(installed, packageName)) {
         Console::println("Package '" + packageName + "' is already installed.");
         return;
     }
-    if (!std::all_of(selected->name.begin(), selected->name.end(), [](unsigned char character) {
-        return std::isalnum(character) || character == '-' || character == '_';
-    })) {
-        Console::errormsg("INVALID_PACKAGE", "Package name contains unsafe characters.");
-        return;
-    }
-    const std::string moduleName = toLower(selected->entry.empty() ? selected->name : selected->entry);
-    if (toLower(moduleName) != toLower(selected->name)) {
-        Console::errormsg("INVALID_PACKAGE", "Package name must match its module manifest name.");
-        return;
-    }
 
     Console::println("Preparing installation of '" + selected->name + "'...");
-    fs::path packageDir = JojoPaths::installedModulesDirectory();
+    fs::path packageDir = JojoPaths::installedPackageRepositoryDirectory();
     std::error_code directoryError;
     fs::create_directories(packageDir, directoryError);
     if (directoryError) {
@@ -594,11 +721,58 @@ void InstalatorTool::install(const std::vector<std::string>& args) {
     }
     const std::string filename = filenameFromUrl(selected->url, selected->name, selected->version);
     fs::path destination = packageDir / filename;
+    const fs::path packageRoot = fs::weakly_canonical(packageDir, directoryError);
+    if (directoryError) {
+        Console::errormsg("INVALID_PACKAGE", "Package destination is not valid.");
+        return;
+    }
+    const fs::path canonicalDestination = fs::weakly_canonical(destination, directoryError);
+    const fs::path relativeDestination = canonicalDestination.lexically_relative(packageRoot);
+    if (directoryError || relativeDestination.empty() || relativeDestination.is_absolute() ||
+        *relativeDestination.begin() == "..") {
+        Console::errormsg("INVALID_PACKAGE", "Package path escaped the module directory.");
+        return;
+    }
 
     Console::println("Downloading package from " + selected->url + "...");
     if (!downloadFile(selected->url, destination)) {
         Console::errormsg("DOWNLOAD_FAILED", "Failed to download package from " + selected->url);
         fs::remove(destination, directoryError);
+        return;
+    }
+
+    if (!selected->sha256.empty() && !matchesSha256(destination, selected->sha256)) {
+        std::error_code removeError;
+        fs::remove(destination, removeError);
+        Console::errormsg("INTEGRITY", "SHA-256 verification failed for package '" + selected->name + "'.");
+        if (removeError) {
+            Console::errormsg("IO_ERROR", "Could not remove the package that failed integrity verification: " +
+                removeError.message());
+        }
+        return;
+    }
+
+    const std::string parsedModuleName = parseModuleNameFromPackage(destination);
+    if (parsedModuleName.empty()) {
+        Console::errormsg("INVALID_PACKAGE", "Package has no valid module manifest.");
+        fs::remove(destination, directoryError);
+        return;
+    }
+    if (parsedModuleName != packageName) {
+        Console::errormsg("INVALID_PACKAGE", "Package manifest name does not match the repository entry.");
+        fs::remove(destination, directoryError);
+        return;
+    }
+
+    if (g_kernel && g_kernel->isModuleLoaded(parsedModuleName)) {
+        if (!isAlreadyInstalled(installed, parsedModuleName)) {
+            installed.push_back(parsedModuleName);
+            if (!saveInstalledPackages(installed)) {
+                Console::errormsg("IO_ERROR", "Failed to record installed package metadata.");
+                return;
+            }
+        }
+        Console::println("Package '" + selected->name + "' is already loaded.");
         return;
     }
 
@@ -608,9 +782,9 @@ void InstalatorTool::install(const std::vector<std::string>& args) {
         return;
     }
 
-    installed.push_back(moduleName);
+    installed.push_back(parsedModuleName);
     if (!saveInstalledPackages(installed)) {
-        g_kernel->unloadModulePackage(moduleName);
+        g_kernel->unloadModulePublic(parsedModuleName);
         Console::errormsg("IO_ERROR", "Failed to record installed package metadata.");
         return;
     }
@@ -630,46 +804,41 @@ void InstalatorTool::uninstall(const std::string& package) {
     }
 
     auto installed = loadInstalledPackages();
-    if (!isAlreadyInstalled(installed, moduleName)) {
-        if (g_kernel && g_kernel->unloadModulePackage(moduleName)) {
-            Console::println("Module unloaded: " + moduleName);
-            return;
-        }
-        Console::errormsg("NO_PACKAGE", "Package '" + moduleName + "' is not installed.");
-        return;
-    }
-
-    const auto previousInstalled = installed;
     installed.erase(std::remove(installed.begin(), installed.end(), moduleName), installed.end());
-    if (!saveInstalledPackages(installed)) {
-        Console::errormsg("IO_ERROR", "Failed to update installed packages list.");
+    if (g_kernel && g_kernel->isModuleLoaded(moduleName) &&
+        !g_kernel->unloadModulePublic(moduleName)) {
+        Console::errormsg("MODULE_ERROR", "Module could not be unloaded; installed-package state was retained.");
         return;
     }
 
-    if (g_kernel && !g_kernel->unloadModulePackage(moduleName)) {
-        if (!saveInstalledPackages(previousInstalled)) {
-            Console::errormsg("IO_ERROR", "Module remains installed and installed-package state could not be restored.");
-            return;
-        }
-        Console::errormsg("MODULE_ERROR", "Module could not be unloaded; the installed package was retained.");
-        return;
-    }
-    if (!g_kernel) {
-        const fs::path packageDirectory = JojoPaths::installedModulesDirectory();
-        for (const auto& entry : fs::directory_iterator(packageDirectory)) {
+    const fs::path packageDirectory = JojoPaths::installedPackageRepositoryDirectory();
+    bool removedPackage = false;
+    std::error_code error;
+    if (fs::exists(packageDirectory, error) && !error) {
+        for (const auto& entry : fs::directory_iterator(packageDirectory, error)) {
+            if (error) break;
             if (!entry.is_regular_file() || entry.path().extension() != ".pkg") continue;
-            std::ifstream manifest(entry.path());
-            std::string line;
-            if (std::getline(manifest, line) && toLower(trim(line)) == "module " + moduleName) {
-                std::error_code error;
-                if (!fs::remove(entry.path(), error) || error) {
-                    saveInstalledPackages(previousInstalled);
+            if (parseModuleNameFromPackage(entry.path()) == moduleName) {
+                if (fs::remove(entry.path(), error) && !error) {
+                    removedPackage = true;
+                } else {
                     Console::errormsg("IO_ERROR", "Could not remove module package: " + error.message());
                     return;
                 }
-                break;
             }
         }
+    }
+    if (error) {
+        Console::errormsg("IO_ERROR", "Could not scan installed modules: " + error.message());
+        return;
+    }
+    if (!saveInstalledPackages(installed)) {
+        if (removedPackage) {
+            Console::errormsg("IO_ERROR", "Package was removed, but installed-package metadata could not be updated.");
+        } else {
+            Console::errormsg("IO_ERROR", "Failed to update installed packages list.");
+        }
+        return;
     }
     Console::println("Package '" + moduleName + "' has been uninstalled.");
 }

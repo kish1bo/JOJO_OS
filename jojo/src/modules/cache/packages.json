@@ -1,0 +1,20 @@
+[
+  {
+    "name": "file-tools",
+    "version": "1.0.0",
+    "description": "Example file helper commands implemented with the JOJO scripting API.",
+    "entry": "file-tools",
+    "commands": "touch, showpath",
+    "filename": "file-tools.pkg",
+    "url": "http://127.0.0.1:8080/modules/file-tools.pkg"
+  },
+  {
+    "name": "hello",
+    "version": "1.0",
+    "description": "A small example module that demonstrates executable JOJO module scripts.",
+    "entry": "hello",
+    "commands": "greet, greet-twice",
+    "filename": "hello.pkg",
+    "url": "http://127.0.0.1:8080/modules/hello.pkg"
+  }
+]

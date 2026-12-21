@@ -24,6 +24,7 @@ __pycache__/
 /jojo/dist/
 /jojo/modules/installed/
 /jojo/modules/cache/
+/jojo/modules/repository/
 /jojo/data/
 /jojo/src/data/
 /jojo/src/downloads/

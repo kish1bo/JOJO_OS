@@ -20,6 +20,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -38,6 +39,13 @@ namespace {
         std::ostringstream buffer;
         std::streambuf* old;
     };
+
+    std::string trim(const std::string& value) {
+        const auto start = value.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) return "";
+        const auto end = value.find_last_not_of(" \t\r\n");
+        return value.substr(start, end - start + 1);
+    }
 
     std::string formatClock(long long seconds) {
         long long h = seconds / 3600;
@@ -402,6 +410,67 @@ InstalatorTool instl;
 SystemUptime uptime;
 NetworkMonitor networkMonitor;
 
+static std::string packageManifestName(const std::filesystem::path& packagePath) {
+    std::ifstream input(packagePath);
+    if (!input) return {};
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const auto last = line.find_last_not_of(" \t\r\n");
+        line = line.substr(first, last - first + 1);
+        if (line.rfind("module ", 0) == 0) return toLower(trim(line.substr(7)));
+    }
+    return {};
+}
+
+static bool packageHasBuiltinFlag(const std::filesystem::path& packagePath) {
+    std::ifstream input(packagePath);
+    if (!input) return false;
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const auto last = line.find_last_not_of(" \t\r\n");
+        line = line.substr(first, last - first + 1);
+        if (line.rfind("builtin ", 0) == 0) {
+            const std::string value = toLower(trim(line.substr(8)));
+            return value == "true" || value == "1";
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> Kernel::installedPackageNames() const {
+    std::vector<std::string> names;
+    std::set<std::string> seen;
+    const std::vector<std::filesystem::path> candidates = {
+        JojoPaths::installedModulesDirectory() / "installed_packages.txt",
+        JojoPaths::installedModulesDirectory() / "installed_modules.txt"
+    };
+    for (const auto& candidate : candidates) {
+        std::ifstream input(candidate);
+        if (!input) continue;
+        std::string line;
+        while (std::getline(input, line)) {
+            const auto trimmed = trim(line);
+            if (trimmed.empty() || trimmed[0] == '#') continue;
+            const std::string lowered = toLower(trimmed);
+            if (seen.insert(lowered).second) names.push_back(lowered);
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+bool Kernel::isModuleLoaded(const std::string& name) const {
+    return modules.count(toLower(name)) != 0;
+}
+
+bool Kernel::unloadModulePublic(const std::string& name) {
+    return unloadModulePackage(name);
+}
+
 std::string Kernel::hashPassword(const std::string& password) {
     return std::to_string(std::hash<std::string>{}(password));
 }
@@ -414,13 +483,26 @@ void Kernel::boot() {
     SYSTEM_INFO sysInfo;
     GetNativeSystemInfo(&sysInfo);
     logs::log("System booted. Version: " + std::string(kProgramVersion) + ", Windows: " + detectWindowsVersion() + ", Arch: " + cpuArchName(sysInfo.wProcessorArchitecture));
-    const auto installedDirectory = JojoPaths::installedModulesDirectory();
+    const auto packageDirectory = JojoPaths::installedPackageRepositoryDirectory();
+    const auto installedNames = installedPackageNames();
+    const auto installedSet = std::set<std::string>(installedNames.begin(), installedNames.end());
     try {
-        std::filesystem::create_directories(installedDirectory);
-        for (const auto& entry : std::filesystem::directory_iterator(installedDirectory)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".pkg" &&
-                !loadModulePackage(entry.path().string())) {
-                logs::log("Installed module failed to load: " + entry.path().string());
+        std::filesystem::create_directories(packageDirectory);
+        std::vector<std::filesystem::path> packageFiles;
+        for (const auto& entry : std::filesystem::directory_iterator(packageDirectory)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".pkg") {
+                packageFiles.push_back(entry.path());
+            }
+        }
+        std::sort(packageFiles.begin(), packageFiles.end());
+        for (const auto& packageFile : packageFiles) {
+            const std::string manifestName = packageManifestName(packageFile);
+            const bool enabledByList = !manifestName.empty() && installedSet.count(manifestName) != 0;
+            const bool builtIn = packageHasBuiltinFlag(packageFile);
+            if ((enabledByList || builtIn) && modules.count(manifestName) == 0) {
+                if (!loadModulePackage(packageFile.string())) {
+                    logs::log("Installed module failed to load: " + packageFile.string());
+                }
             }
         }
     } catch (const std::filesystem::filesystem_error& error) {
@@ -451,17 +533,25 @@ bool Kernel::loadModulePackage(const std::string& packagePath) {
         const auto last = line.find_last_not_of(" \t\r\n");
         line = line.substr(first, last - first + 1);
         if (line.rfind("module ", 0) == 0) {
-            moduleName = line.substr(7);
+            moduleName = trim(line.substr(7));
             currentCommand = nullptr;
             continue;
         }
         if (line.rfind("version ", 0) == 0) {
-            moduleVersion = line.substr(8);
+            moduleVersion = trim(line.substr(8));
             currentCommand = nullptr;
             continue;
         }
         if (line.rfind("description ", 0) == 0) {
-            moduleDescription = line.substr(12);
+            moduleDescription = trim(line.substr(12));
+            currentCommand = nullptr;
+            continue;
+        }
+        if (line.rfind("builtin ", 0) == 0) {
+            currentCommand = nullptr;
+            continue;
+        }
+        if (line.rfind("provides ", 0) == 0) {
             currentCommand = nullptr;
             continue;
         }
@@ -488,7 +578,6 @@ bool Kernel::loadModulePackage(const std::string& packagePath) {
             continue;
         }
         logs::log("Module manifest has an unknown directive: " + line);
-        return false;
     }
 
     moduleName = toLower(moduleName);
@@ -834,7 +923,7 @@ void Kernel::handleCommand(const Command& cmd) { //handle incoming commands
     it->second.handler(cmd);
 }
 
-void Kernel::addCommand(const std::string& name, std::function<void(const Command&)> handler,
+void Kernel::addCommand(const std::string& name, std::function<void(const Command&)> handler, //
                        SystemState minState, bool requireRoot, const std::string& moduleName) {
     CommandEntry entry{std::move(handler), minState, requireRoot, moduleName};
     const auto inserted = commands.emplace(toLower(name), std::move(entry));
@@ -1540,14 +1629,14 @@ void Kernel::printVersionPage() const { //print version information
 
     Console::clear();
     Console::println("\033[1;36m+======================================================+\033[0m");
-    Console::println("\033[1;36m|                 J O J O   O S                        |\033[0m");
-    Console::println("\033[1;36m|                                                      |\033[0m");
-    Console::println("\033[1;33m|                 JJJJJJJJJJJ                          |\033[0m");
-    Console::println("\033[1;33m|                       J                              |\033[0m");
-    Console::println("\033[1;33m|                       J                              |\033[0m");
-    Console::println("\033[1;33m|                 J     J                              |\033[0m");
-    Console::println("\033[1;33m|                  JJJJJ                               |\033[0m");
-    Console::println("\033[1;36m|                                                      |\033[0m");
+    Console::println("\033[1;36m|                 J O J O   O S                         |\033[0m");
+    Console::println("\033[1;36m|                                                       |\033[0m");
+    Console::println("\033[1;33m|                 ############                          |\033[0m");
+    Console::println("\033[1;33m|                       ##                              |\033[0m");
+    Console::println("\033[1;33m|                       ##                              |\033[0m");
+    Console::println("\033[1;33m|                 ##    ##                              |\033[0m");
+    Console::println("\033[1;33m|                  ######                               |\033[0m");
+    Console::println("\033[1;36m|                                                       |\033[0m");
     Console::println("\033[1;36m+======================================================+\033[0m");
     Console::println("\033[1mProgram\033[0m");
     Console::println(std::string("  Version          : v") + kProgramVersion);
@@ -1720,9 +1809,7 @@ bool Kernel::saveUsers() {
 }
 
 void Kernel::cmdProcctl(const Command& cmd) {
-    // check if package enabled flag exists
-    std::filesystem::path flag = JojoPaths::applicationDirectory() / "data" / "process_control_enabled";
-    if (!std::filesystem::exists(flag)) {
+    if (modules.count("process-control") == 0) {
         Console::errormsg("ACCES_DENIED", "Process control package not installed.");
         return;
     }
