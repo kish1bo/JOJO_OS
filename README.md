@@ -90,7 +90,7 @@ git clone https://host/owner/repository.git my-copy
 
 Root/admin встановлює модулі за назвою (`install <name>`) або індексом зі
 списку (`install #N`), а видаляє командою `uninstall <name>` (або
-`module unload <name>`). Файли встановлених модулів
+`rpl unload <name>`). Файли встановлених модулів
 зберігаються окремо в `modules\installed`; вихідний каталог репозиторію
 `modules\repository` не змінюється. Конфлікти імен команд відхиляються.
 Скриптовий модуль не є ізольованою пісочницею: його команди виконуються з

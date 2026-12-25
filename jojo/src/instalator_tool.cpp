@@ -2,6 +2,7 @@
 #include "console.h"
 #include "kernel.h"
 #include "jojo_paths.h"
+#include "windows_process.h"
 #include <fstream>
 #include <iostream>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <iomanip>
 #include <cctype>
 #include <functional>
+#include <chrono>
 #ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
@@ -28,6 +30,7 @@ struct PackageInfo {
     std::string description;
     std::string entry;
     std::string sha256;
+    std::string filename;
 };
 
 static fs::path packageDataDirectory() {
@@ -179,6 +182,7 @@ static bool parsePackageIndex(const std::string& content, std::vector<PackageInf
         pkg.description = object["description"];
         pkg.entry = object["entry"];
         pkg.sha256 = object["sha256"];
+        pkg.filename = object["filename"];
         if (pkg.name.empty() || pkg.version.empty() || pkg.url.empty()) return false;
         packages.push_back(pkg);
         if (!skipWhitespace(content, pos)) {
@@ -231,7 +235,10 @@ static std::vector<PackageInfo> loadPackageIndex() {
         Console::errormsg("REPOSITORY_ERROR", "Could not fetch module index from " + repositoryUrl +
             (fs::exists(indexPath) ? "; using the last cached index" : ""));
     }
-    if (!fs::exists(indexPath)) indexPath = packageDataDirectory() / "index.json";
+    if (!fs::exists(indexPath)) {
+        indexPath = packageDataDirectory() / "packages.json";
+        if (!fs::exists(indexPath)) indexPath = packageDataDirectory() / "index.json";
+    }
     if (!fs::exists(indexPath)) return packages;
     std::ifstream in(indexPath, std::ios::binary);
     if (!in) return packages;
@@ -420,18 +427,22 @@ static bool downloadFile(const std::string& url, const fs::path& targetPath) {
 #endif
 }
 
-static std::string filenameFromUrl(const std::string& url, const std::string& name, const std::string& version) {
-    (void)url;
-    auto safePart = [](const std::string& value) {
-        std::string safe;
-        for (unsigned char character : value) {
-            if (std::isalnum(character) || character == '-' || character == '_' || character == '.') {
-                safe += static_cast<char>(character);
-            }
-        }
-        return safe;
-    };
-    return safePart(name) + "-" + safePart(version) + ".pkg";
+static std::string packageFilename(const PackageInfo& package) {
+    std::string filename = package.filename;
+    if (filename.empty()) {
+        const auto separator = package.url.find_last_of("/\\");
+        filename = separator == std::string::npos ? package.url : package.url.substr(separator + 1);
+        const auto query = filename.find_first_of("?#");
+        if (query != std::string::npos) filename.resize(query);
+    }
+    if (filename.empty() || filename == "." || filename == ".." ||
+        fs::path(filename).filename() != fs::path(filename)) return {};
+    for (unsigned char character : filename) {
+        if (!(std::isalnum(character) || character == '-' || character == '_' ||
+              character == '.' || character == '+')) return {};
+    }
+    const std::string extension = toLower(fs::path(filename).extension().string());
+    return extension == ".zip" || extension == ".pkg" ? filename : std::string();
 }
 
 static std::string parseModuleNameFromPackage(const fs::path& packagePath) {
@@ -517,6 +528,101 @@ static bool matchesSha256(const fs::path& path, const std::string& expected) {
     return toLower(actual) == toLower(expected);
 }
 
+static bool validateArchiveListing(const std::string& listing, const std::string& verboseListing,
+    std::string& error) {
+    std::istringstream members(listing);
+    std::istringstream details(verboseListing);
+    std::string member;
+    std::string detail;
+    bool containsManifest = false;
+    while (std::getline(members, member)) {
+        if (!member.empty() && member.back() == '\r') member.pop_back();
+        if (member.empty()) continue;
+        const fs::path memberPath(member);
+        if (memberPath.is_absolute() || memberPath.has_root_name()) {
+            error = "Archive contains an absolute path.";
+            return false;
+        }
+        for (const auto& component : memberPath) {
+            if (component == ".." || component.string().find(':') != std::string::npos) {
+                error = "Archive contains a path outside its module directory.";
+                return false;
+            }
+        }
+        if (memberPath == fs::path("module.pkg") || memberPath == fs::path("./module.pkg")) {
+            containsManifest = true;
+        }
+        if (!std::getline(details, detail) || detail.empty() ||
+            (detail[0] != '-' && detail[0] != 'd')) {
+            error = "Archive contains a link or unsupported file type.";
+            return false;
+        }
+    }
+    if (!containsManifest) {
+        error = "Archive does not contain module.pkg at its root.";
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+static bool extractModuleArchive(const fs::path& archive, const fs::path& destination,
+    std::string& error) {
+    WindowsProcess::Result listing;
+    if (!WindowsProcess::runCaptured("tar.exe", {"-tf", archive.string()}, "", listing, error) ||
+        listing.exitCode != 0) {
+        if (error.empty()) error = "tar.exe could not list the module archive.";
+        return false;
+    }
+    WindowsProcess::Result verboseListing;
+    if (!WindowsProcess::runCaptured("tar.exe", {"-tvf", archive.string()}, "", verboseListing, error) ||
+        verboseListing.exitCode != 0) {
+        if (error.empty()) error = "tar.exe could not inspect the module archive.";
+        return false;
+    }
+    if (!validateArchiveListing(listing.output, verboseListing.output, error)) return false;
+
+    WindowsProcess::Result extraction;
+    if (!WindowsProcess::runCaptured("tar.exe",
+            {"-xf", archive.string(), "-C", destination.string()}, "", extraction, error) ||
+        extraction.exitCode != 0) {
+        if (error.empty()) {
+            error = "tar.exe failed to extract the module archive: " + extraction.output;
+        }
+        return false;
+    }
+
+    const fs::path root = fs::weakly_canonical(destination);
+    for (const auto& entry : fs::recursive_directory_iterator(destination)) {
+        if (entry.is_symlink()) {
+            error = "Extracted archive contains a symbolic link.";
+            return false;
+        }
+        const fs::path resolved = fs::weakly_canonical(entry.path());
+        const fs::path relative = resolved.lexically_relative(root);
+        if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") {
+            error = "Extracted archive escaped its staging directory.";
+            return false;
+        }
+    }
+    error.clear();
+    return true;
+}
+
+class ScopedDirectory {
+public:
+    explicit ScopedDirectory(fs::path path) : path_(std::move(path)) {}
+    ~ScopedDirectory() {
+        std::error_code error;
+        fs::remove_all(path_, error);
+        if (error) {
+            Console::errormsg("IO_ERROR", "Could not clean temporary module directory: " + error.message());
+        }
+    }
+private:
+    fs::path path_;
+};
+
 void InstalatorTool::listAvailable() const {
     auto packages = loadPackageIndex();
     auto installed = loadInstalledPackages();
@@ -597,7 +703,7 @@ void InstalatorTool::configureRepository(const std::vector<std::string>& args) c
             Console::println("Module index: " + trim(url));
         } else {
             Console::println("No remote module index configured.");
-            Console::println("Start package_server.py, then run: repo set http://127.0.0.1:8080/index.json");
+            Console::println("Start package_server.py, then run: repo set http://127.0.0.1:8080/packages.json");
         }
         return;
     }
@@ -615,7 +721,7 @@ void InstalatorTool::configureRepository(const std::vector<std::string>& args) c
             repositoryPath.substr(repositoryPath.size() - 4) == ".git") repositoryPath.resize(repositoryPath.size() - 4);
         const auto treeMarker = repositoryPath.find("/tree/");
         if (treeMarker == std::string::npos) {
-            url = "https://raw.githubusercontent.com/" + repositoryPath + "/main/index.json";
+            url = "https://raw.githubusercontent.com/" + repositoryPath + "/main/packages.json";
         } else {
             const std::string ownerAndRepo = repositoryPath.substr(0, treeMarker);
             const std::string branchAndPath = repositoryPath.substr(treeMarker + 6);
@@ -624,7 +730,7 @@ void InstalatorTool::configureRepository(const std::vector<std::string>& args) c
             const std::string subdirectory = branchEnd == std::string::npos ? "" : branchAndPath.substr(branchEnd + 1);
             url = "https://raw.githubusercontent.com/" + ownerAndRepo + "/" + branch + "/";
             if (!subdirectory.empty()) url += subdirectory + "/";
-            url += "index.json";
+            url += "packages.json";
         }
     }
     if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) {
@@ -705,45 +811,61 @@ void InstalatorTool::install(const std::vector<std::string>& args) {
         return;
     }
     const std::string packageName = toLower(selected->name);
+    const std::string filename = packageFilename(*selected);
+    if (filename.empty()) {
+        Console::errormsg("INVALID_PACKAGE", "Package index contains an unsafe archive filename.");
+        return;
+    }
     auto installed = loadInstalledPackages();
     if (isAlreadyInstalled(installed, packageName)) {
         Console::println("Package '" + packageName + "' is already installed.");
         return;
     }
+    if (g_kernel && g_kernel->isModuleLoaded(packageName)) {
+        Console::errormsg("ALREADY_EXISTS", "Unload the manually loaded module before installing its repository package.");
+        return;
+    }
 
     Console::println("Preparing installation of '" + selected->name + "'...");
-    fs::path packageDir = JojoPaths::installedPackageRepositoryDirectory();
+    const fs::path packageDir = JojoPaths::installedPackageRepositoryDirectory();
+    const fs::path cacheDirectory = JojoPaths::moduleCacheDirectory();
     std::error_code directoryError;
     fs::create_directories(packageDir, directoryError);
     if (directoryError) {
         Console::errormsg("IO_ERROR", "Could not create module directory: " + directoryError.message());
         return;
     }
-    const std::string filename = filenameFromUrl(selected->url, selected->name, selected->version);
-    fs::path destination = packageDir / filename;
-    const fs::path packageRoot = fs::weakly_canonical(packageDir, directoryError);
+    fs::create_directories(cacheDirectory, directoryError);
     if (directoryError) {
-        Console::errormsg("INVALID_PACKAGE", "Package destination is not valid.");
+        Console::errormsg("IO_ERROR", "Could not create module download cache: " + directoryError.message());
         return;
     }
-    const fs::path canonicalDestination = fs::weakly_canonical(destination, directoryError);
-    const fs::path relativeDestination = canonicalDestination.lexically_relative(packageRoot);
-    if (directoryError || relativeDestination.empty() || relativeDestination.is_absolute() ||
-        *relativeDestination.begin() == "..") {
-        Console::errormsg("INVALID_PACKAGE", "Package path escaped the module directory.");
+    const fs::path archivePath = cacheDirectory / filename;
+    const fs::path moduleDirectory = packageDir / packageName;
+    if (fs::exists(moduleDirectory, directoryError) || directoryError) {
+        Console::errormsg("ALREADY_EXISTS", "Module directory already exists; remove it before installing.");
         return;
     }
 
     Console::println("Downloading package from " + selected->url + "...");
-    if (!downloadFile(selected->url, destination)) {
+    if (!downloadFile(selected->url, archivePath)) {
         Console::errormsg("DOWNLOAD_FAILED", "Failed to download package from " + selected->url);
-        fs::remove(destination, directoryError);
+        fs::remove(archivePath, directoryError);
         return;
     }
 
-    if (!selected->sha256.empty() && !matchesSha256(destination, selected->sha256)) {
+    const std::string extension = toLower(fs::path(filename).extension().string());
+    const bool isArchive = extension == ".zip";
+    if (isArchive && (selected->sha256.size() != 64 ||
+        !std::all_of(selected->sha256.begin(), selected->sha256.end(),
+            [](unsigned char character) { return std::isxdigit(character) != 0; }))) {
+        Console::errormsg("INVALID_PACKAGE", "ZIP packages must include a 64-character SHA-256 digest.");
+        fs::remove(archivePath, directoryError);
+        return;
+    }
+    if (!selected->sha256.empty() && !matchesSha256(archivePath, selected->sha256)) {
         std::error_code removeError;
-        fs::remove(destination, removeError);
+        fs::remove(archivePath, removeError);
         Console::errormsg("INTEGRITY", "SHA-256 verification failed for package '" + selected->name + "'.");
         if (removeError) {
             Console::errormsg("IO_ERROR", "Could not remove the package that failed integrity verification: " +
@@ -752,44 +874,74 @@ void InstalatorTool::install(const std::vector<std::string>& args) {
         return;
     }
 
-    const std::string parsedModuleName = parseModuleNameFromPackage(destination);
-    if (parsedModuleName.empty()) {
-        Console::errormsg("INVALID_PACKAGE", "Package has no valid module manifest.");
-        fs::remove(destination, directoryError);
+    if (!isArchive && extension != ".pkg") {
+        Console::errormsg("INVALID_PACKAGE", "Only ZIP archives and legacy .pkg manifests are supported.");
+        fs::remove(archivePath, directoryError);
         return;
     }
-    if (parsedModuleName != packageName) {
-        Console::errormsg("INVALID_PACKAGE", "Package manifest name does not match the repository entry.");
-        fs::remove(destination, directoryError);
+    const auto stagingName = ".staging-" + packageName + "-" +
+        std::to_string(GetCurrentProcessId()) + "-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path stagingDirectory = packageDir / stagingName;
+    if (!fs::create_directory(stagingDirectory, directoryError) || directoryError) {
+        Console::errormsg("IO_ERROR", "Could not create staging directory: " + directoryError.message());
         return;
     }
-
-    if (g_kernel && g_kernel->isModuleLoaded(parsedModuleName)) {
-        if (!isAlreadyInstalled(installed, parsedModuleName)) {
-            installed.push_back(parsedModuleName);
-            if (!saveInstalledPackages(installed)) {
-                Console::errormsg("IO_ERROR", "Failed to record installed package metadata.");
-                return;
-            }
+    ScopedDirectory stagingCleanup(stagingDirectory);
+    const fs::path stagedManifest = stagingDirectory / "module.pkg";
+    std::string extractionError;
+    if (isArchive) {
+        if (!extractModuleArchive(archivePath, stagingDirectory, extractionError)) {
+            Console::errormsg("INVALID_PACKAGE", extractionError);
+            return;
         }
-        Console::println("Package '" + selected->name + "' is already loaded.");
+    } else {
+        fs::copy_file(archivePath, stagedManifest, fs::copy_options::overwrite_existing, directoryError);
+        if (directoryError) {
+            Console::errormsg("IO_ERROR", "Could not stage legacy module manifest: " + directoryError.message());
+            return;
+        }
+    }
+
+    const std::string parsedModuleName = parseModuleNameFromPackage(stagedManifest);
+    if (parsedModuleName.empty() || parsedModuleName != packageName) {
+        Console::errormsg("INVALID_PACKAGE", "Package manifest name does not match the repository entry.");
         return;
     }
 
-    if (!g_kernel || !g_kernel->loadModulePackage(destination.string())) {
+    fs::rename(stagingDirectory, moduleDirectory, directoryError);
+    if (directoryError) {
+        Console::errormsg("IO_ERROR", "Could not move the extracted module into modules/: " +
+            directoryError.message());
+        return;
+    }
+
+    const fs::path installedManifest = moduleDirectory / "module.pkg";
+    if (!g_kernel || !g_kernel->loadModulePackage(installedManifest.string())) {
+        std::error_code removeError;
+        fs::remove_all(moduleDirectory, removeError);
         Console::errormsg("INVALID_PACKAGE", "Package has no valid module manifest or its commands conflict.");
-        fs::remove(destination);
+        if (removeError) {
+            Console::errormsg("IO_ERROR", "Could not remove the invalid module directory: " +
+                removeError.message());
+        }
         return;
     }
 
     installed.push_back(parsedModuleName);
     if (!saveInstalledPackages(installed)) {
         g_kernel->unloadModulePublic(parsedModuleName);
+        std::error_code removeError;
+        fs::remove_all(moduleDirectory, removeError);
         Console::errormsg("IO_ERROR", "Failed to record installed package metadata.");
+        if (removeError) {
+            Console::errormsg("IO_ERROR", "Could not remove the unrecorded module directory: " +
+                removeError.message());
+        }
         return;
     }
 
-    Console::println("Package '" + selected->name + "' installed to " + destination.string() + ".");
+    Console::println("Package '" + selected->name + "' installed to " + moduleDirectory.string() + ".");
 }
 
 void InstalatorTool::uninstall(const std::string& package) {
@@ -812,20 +964,38 @@ void InstalatorTool::uninstall(const std::string& package) {
     }
 
     const fs::path packageDirectory = JojoPaths::installedPackageRepositoryDirectory();
-    bool removedPackage = false;
     std::error_code error;
-    if (fs::exists(packageDirectory, error) && !error) {
-        for (const auto& entry : fs::directory_iterator(packageDirectory, error)) {
-            if (error) break;
-            if (!entry.is_regular_file() || entry.path().extension() != ".pkg") continue;
-            if (parseModuleNameFromPackage(entry.path()) == moduleName) {
-                if (fs::remove(entry.path(), error) && !error) {
-                    removedPackage = true;
-                } else {
-                    Console::errormsg("IO_ERROR", "Could not remove module package: " + error.message());
-                    return;
-                }
+    const fs::path moduleDirectory = packageDirectory / moduleName;
+    bool removedInstalledFiles = false;
+    if (fs::exists(moduleDirectory, error) && !error) {
+        const fs::path canonicalRoot = fs::weakly_canonical(packageDirectory, error);
+        const fs::path canonicalModule = fs::weakly_canonical(moduleDirectory, error);
+        const fs::path relativeModule = canonicalModule.lexically_relative(canonicalRoot);
+        if (error || relativeModule.empty() || relativeModule.is_absolute() ||
+            *relativeModule.begin() == ".." || fs::is_symlink(moduleDirectory)) {
+            Console::errormsg("INVALID_PACKAGE", "Installed module path is outside modules/.");
+            return;
+        }
+        fs::remove_all(moduleDirectory, error);
+        if (error) {
+            Console::errormsg("IO_ERROR", "Could not remove module directory: " + error.message());
+            return;
+        }
+        removedInstalledFiles = true;
+    }
+    if (error) {
+        Console::errormsg("IO_ERROR", "Could not inspect module directory: " + error.message());
+        return;
+    }
+    for (const auto& entry : fs::directory_iterator(packageDirectory, error)) {
+        if (error) break;
+        if (!entry.is_regular_file() || entry.path().extension() != ".pkg") continue;
+        if (parseModuleNameFromPackage(entry.path()) == moduleName) {
+            if (!fs::remove(entry.path(), error) || error) {
+                Console::errormsg("IO_ERROR", "Could not remove legacy module package: " + error.message());
+                return;
             }
+            removedInstalledFiles = true;
         }
     }
     if (error) {
@@ -833,8 +1003,8 @@ void InstalatorTool::uninstall(const std::string& package) {
         return;
     }
     if (!saveInstalledPackages(installed)) {
-        if (removedPackage) {
-            Console::errormsg("IO_ERROR", "Package was removed, but installed-package metadata could not be updated.");
+        if (removedInstalledFiles) {
+            Console::errormsg("IO_ERROR", "Module files were removed, but installed-package metadata could not be updated.");
         } else {
             Console::errormsg("IO_ERROR", "Failed to update installed packages list.");
         }

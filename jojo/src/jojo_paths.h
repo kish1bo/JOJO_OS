@@ -23,11 +23,11 @@ namespace JojoPaths {
     }
 
     inline std::filesystem::path installedPackageRepositoryDirectory() {
-        return modulesDirectory() / "package_repo";
+        return modulesDirectory();
     }
 
     inline std::filesystem::path moduleRepositoryDirectory() {
-        return modulesDirectory() / "repository";
+        return applicationDirectory() / "repo";
     }
 
     inline std::filesystem::path moduleCacheDirectory() {
@@ -40,6 +40,19 @@ namespace JojoPaths {
 
     inline std::filesystem::path startupConfiguration() {
         return applicationDirectory() / "config" / "startup.jojo";
+    }
+
+    inline std::filesystem::path userStartupConfiguration(const std::string& username) {
+        std::string safeName = username;
+        for (char& character : safeName) {
+            if (character == '\\' || character == '/' || character == ':' ||
+                character == '*' || character == '?' || character == '"' ||
+                character == '<' || character == '>' || character == '|') {
+                character = '_';
+            }
+        }
+        if (safeName.empty()) safeName = "guest";
+        return applicationDirectory() / "config" / "users" / (safeName + ".jojo");
     }
 
     inline std::filesystem::path moduleRepositoryUrl() {

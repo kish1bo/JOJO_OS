@@ -1,4 +1,5 @@
 #include "nano.h"
+#include "jojo_version.h"
 
 #include <conio.h>
 #include <iostream>
@@ -10,7 +11,7 @@
 namespace {
     void draw(const std::string& path, const std::vector<std::string>& lines,
         size_t row, size_t column, bool modified, const std::string& status) {
-        std::cout << "\033[2J\033[H\033[1;36mJOJO nano - " << path
+        std::cout << "\033[2J\033[H\033[1;36m" << kJojoProductName << " nano - " << path
             << (modified ? " [modified]" : "") << "\033[0m\n";
 
         constexpr size_t visibleLines = 20;

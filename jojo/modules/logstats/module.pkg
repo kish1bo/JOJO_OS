@@ -1,0 +1,4 @@
+module logstats
+version 1.0.0
+description Count successful logins and failed attempts in the JOJO history log.
+exec logstats python main.py

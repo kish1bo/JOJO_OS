@@ -2,6 +2,7 @@
 #include "console.h"
 #include "kernel.h"
 #include "jojo_paths.h"
+#include "windows_process.h"
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -26,28 +27,6 @@ namespace {
         return value.substr(first, last - first + 1);
     }
 
-#ifdef _WIN32
-    std::string quoteWindowsArgument(const std::string& argument) {
-        std::string quoted = "\"";
-        size_t backslashes = 0;
-        for (char character : argument) {
-            if (character == '\\') {
-                ++backslashes;
-            } else if (character == '"') {
-                quoted.append(backslashes * 2 + 1, '\\');
-                quoted += '"';
-                backslashes = 0;
-            } else {
-                quoted.append(backslashes, '\\');
-                backslashes = 0;
-                quoted += character;
-            }
-        }
-        quoted.append(backslashes * 2, '\\');
-        quoted += '"';
-        return quoted;
-    }
-#endif
 }
 
 FileSystem::FileSystem() {
@@ -76,6 +55,7 @@ bool FileSystem::isLoggedIn() const {
 }
 
 fs::path FileSystem::activeBoundary() const {
+    if (kernel && kernel->preserveRootEnabled()) return cage;
     return canAccessRootArea() ? root : cage;
 }
 
@@ -244,8 +224,9 @@ bool FileSystem::cloneRepository(const std::string& url, const std::string& dest
     }
 
     const std::string executablePath(gitPath, gitPathLength);
-    const std::string commandLine = quoteWindowsArgument(executablePath) + " clone -- " + quoteWindowsArgument(url) +
-        " " + quoteWindowsArgument(target.string());
+    const std::string commandLine = WindowsProcess::quoteWindowsArgument(executablePath) +
+        " clone -- " + WindowsProcess::quoteWindowsArgument(url) +
+        " " + WindowsProcess::quoteWindowsArgument(target.string());
     std::vector<char> mutableCommand(commandLine.begin(), commandLine.end());
     mutableCommand.push_back('\0');
     STARTUPINFOA startup{};

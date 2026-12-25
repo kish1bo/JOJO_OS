@@ -1,13 +1,16 @@
 #pragma once
 
-inline constexpr const char* kProgramVersion = "0.3.4";
+#include "jojo_version.h"
 
 #include <functional>
 #include <memory>
 #include <list>
+#include <thread>
 #include <string>
+#include <unordered_set>
 #include <unordered_map>
 #include <vector>
+#include "windows_process.h"
 
 struct User {
     std::string username;
@@ -38,6 +41,7 @@ private:
         SystemState minState;
         bool requireRoot;
         std::string moduleName;
+        bool externalProcess;
     };
     struct ModuleInfo {
         std::string name;
@@ -45,14 +49,32 @@ private:
         std::string packagePath;
         std::vector<std::string> commandNames;
     };
+    struct BackgroundJob {
+        unsigned int id;
+        std::string moduleName;
+        std::string command;
+        WindowsProcess::ChildProcess child;
+        std::thread outputReader;
+        bool completed = false;
+        DWORD exitCode = STILL_ACTIVE;
+    };
     std::unordered_map<std::string, CommandEntry> commands;
     std::unordered_map<std::string, ModuleInfo> modules;
+    std::unordered_map<std::string, std::string> manualPages;
+    std::unordered_set<std::string> externalModuleCommands;
+    std::vector<BackgroundJob> backgroundJobs;
     std::list<User> users;
     User* currentUser;
     SystemState systemState;
     std::unique_ptr<FileSystem> fileSystem;
     std::unordered_map<std::string, std::string> environment;
     unsigned int moduleExecutionDepth;
+    unsigned int nextJobId;
+    bool launchInBackground;
+    bool pipelineInputActive;
+    bool preserveRoot;
+    bool restartRequested;
+    std::vector<std::string> commandHistory;
 
     // Command handlers
     void cmdLogin(const Command& cmd);
@@ -76,6 +98,11 @@ private:
     void cmdPasswd(const Command& cmd);
     void cmdModules(const Command& cmd);
     void cmdModule(const Command& cmd);
+    void cmdGrep(const Command& cmd);
+    void cmdHistory(const Command& cmd);
+    void cmdJobs(const Command& cmd);
+    void cmdKill(const Command& cmd);
+    void cmdMan(const Command& cmd);
 
     // Utility functions
     std::string hashPassword(const std::string& password);
@@ -87,6 +114,12 @@ private:
     std::string expandEnvironment(const std::string& input) const;
     bool authorizeCommand(const CommandEntry& entry) const;
     bool unloadModule(const std::string& name);
+    bool runModuleProcess(const std::string& moduleName, const std::string& moduleDirectory,
+        const std::string& executable, const std::string& script,
+        const std::vector<std::string>& arguments);
+    bool readInteractiveLine(const std::string& prompt, std::string& input);
+    bool readPassword(const std::string& prompt, std::string& input);
+    void loadConfigForUser(const std::string& username);
 
 public:
     Kernel();
@@ -111,10 +144,13 @@ public:
     // register a command with minimum state and whether root access is required
     void addCommand(const std::string& name, std::function<void(const Command&)> handler,
                     SystemState minState = SystemState::LOGGED_OUT, bool requireRoot = false,
-                    const std::string& moduleName = "core");
+                    const std::string& moduleName = "core", bool externalProcess = false);
 
     bool isRootUser() const;
     bool canAccessRootArea() const;
+    void setPreserveRoot(bool enabled);
+    bool preserveRootEnabled() const;
+    bool shouldRestart() const;
     std::string currentUsername() const;
     std::string currentRoleLabel() const;
     std::string currentPathLabel() const;

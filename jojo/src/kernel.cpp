@@ -9,6 +9,7 @@
 #include "script.h"
 #include "network_monitor.h"
 #include "jojo_paths.h"
+#include "windows_process.h"
 #include <fstream>
 #include <functional>
 #include <algorithm>
@@ -20,6 +21,9 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <conio.h>
+#include <io.h>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -33,11 +37,30 @@ namespace {
     class CoutRedirect {
     public:
         CoutRedirect() : old(std::cout.rdbuf(buffer.rdbuf())) {}
-        ~CoutRedirect() { std::cout.rdbuf(old); }
+        ~CoutRedirect() {
+            std::cout.flush();
+            std::cout.rdbuf(old);
+        }
         std::string str() const { return buffer.str(); }
     private:
         std::ostringstream buffer;
         std::streambuf* old;
+    };
+
+    class CinRedirect {
+    public:
+        explicit CinRedirect(std::istream& input)
+            : old(std::cin.rdbuf()), oldState(std::cin.rdstate()) {
+            std::cin.rdbuf(input.rdbuf());
+            std::cin.clear();
+        }
+        ~CinRedirect() {
+            std::cin.rdbuf(old);
+            std::cin.clear(oldState);
+        }
+    private:
+        std::streambuf* old;
+        std::ios::iostate oldState;
     };
 
     std::string trim(const std::string& value) {
@@ -45,6 +68,62 @@ namespace {
         if (start == std::string::npos) return "";
         const auto end = value.find_last_not_of(" \t\r\n");
         return value.substr(start, end - start + 1);
+    }
+
+    std::string findExecutable(const std::string& name) {
+        std::vector<char> buffer(32768);
+        const DWORD length = SearchPathA(nullptr, name.c_str(), ".exe",
+            static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+        if (length == 0 || length >= buffer.size()) return "";
+        return std::string(buffer.data(), length);
+    }
+
+    std::string findPythonExecutable(const std::string& requested, bool& useLauncher,
+        std::string& error) {
+        useLauncher = false;
+        char configuredPath[32768] = {};
+        const DWORD configuredLength = GetEnvironmentVariableA(
+            "JOJO_PYTHON", configuredPath, static_cast<DWORD>(sizeof(configuredPath)));
+        if (configuredLength > 0 && configuredLength < sizeof(configuredPath)) {
+            const std::filesystem::path configured(configuredPath);
+            std::error_code pathError;
+            if (configured.has_parent_path() || configured.is_absolute()) {
+                if (std::filesystem::is_regular_file(configured, pathError) && !pathError) {
+                    return configured.string();
+                }
+            } else {
+                const std::string resolved = findExecutable(configured.string());
+                if (!resolved.empty()) return resolved;
+            }
+            error = "JOJO_PYTHON does not point to a usable Python executable: " +
+                std::string(configuredPath);
+            return "";
+        }
+
+        std::string resolved = findExecutable(requested);
+        if (!resolved.empty()) return resolved;
+
+        char localAppData[32768] = {};
+        const DWORD localAppDataLength = GetEnvironmentVariableA(
+            "LOCALAPPDATA", localAppData, static_cast<DWORD>(sizeof(localAppData)));
+        if (localAppDataLength > 0 && localAppDataLength < sizeof(localAppData)) {
+            const auto alias = std::filesystem::path(localAppData) /
+                "Microsoft" / "WindowsApps" / "python.exe";
+            std::error_code pathError;
+            if (std::filesystem::is_regular_file(alias, pathError) && !pathError) {
+                return alias.string();
+            }
+        }
+
+        resolved = findExecutable("py");
+        if (!resolved.empty()) {
+            useLauncher = true;
+            return resolved;
+        }
+
+        error = "Python was not found. Install Python, add it to PATH, or set "
+            "JOJO_PYTHON to the full path of python.exe.";
+        return "";
     }
 
     std::string formatClock(long long seconds) {
@@ -382,10 +461,12 @@ Kernel* g_kernel = nullptr;
         return "Windows";
     }
 
-Kernel::Kernel() : currentUser(nullptr), systemState(SystemState::LOGGED_OUT), moduleExecutionDepth(0) {
+Kernel::Kernel() : currentUser(nullptr), systemState(SystemState::LOGGED_OUT),
+    moduleExecutionDepth(0), nextJobId(1), launchInBackground(false), pipelineInputActive(false),
+    preserveRoot(false), restartRequested(false) {
     environment["SHELL"] = "jojo";
     environment["TERM"] = "jojo-console";
-    environment["VERSION"] = kProgramVersion;
+    environment["VERSION"] = kJojoVersion;
     if (const char* path = std::getenv("PATH")) environment["PATH"] = path;
     // attempt to load persisted users; fall back to defaults
     loadUsers();
@@ -398,13 +479,30 @@ Kernel::Kernel() : currentUser(nullptr), systemState(SystemState::LOGGED_OUT), m
         if (!saveUsers()) {
             Console::errormsg("IO_ERROR", "Could not initialize the user database");
         }
+        const auto historyPath = JojoPaths::applicationDirectory() / "data" / "log" / "commands.log";
+        std::ifstream historyInput(historyPath);
+        std::string historyLine;
+        while (std::getline(historyInput, historyLine)) commandHistory.push_back(historyLine);
+        if (commandHistory.size() > 1000) {
+            commandHistory.erase(commandHistory.begin(),
+                commandHistory.begin() + static_cast<std::ptrdiff_t>(commandHistory.size() - 1000));
+        }
     }
 
     fileSystem = std::make_unique<FileSystem>(this);
     initCommands();
 }
 
-Kernel::~Kernel() = default;
+Kernel::~Kernel() {
+    for (auto& job : backgroundJobs) {
+        if (job.child.process && !job.completed) {
+            TerminateProcess(job.child.process, 1);
+            WaitForSingleObject(job.child.process, INFINITE);
+        }
+        if (job.outputReader.joinable()) job.outputReader.join();
+        WindowsProcess::close(job.child);
+    }
+}
 Sysctl sysctl;
 InstalatorTool instl;
 SystemUptime uptime;
@@ -422,23 +520,6 @@ static std::string packageManifestName(const std::filesystem::path& packagePath)
         if (line.rfind("module ", 0) == 0) return toLower(trim(line.substr(7)));
     }
     return {};
-}
-
-static bool packageHasBuiltinFlag(const std::filesystem::path& packagePath) {
-    std::ifstream input(packagePath);
-    if (!input) return false;
-    std::string line;
-    while (std::getline(input, line)) {
-        const auto first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos || line[first] == '#') continue;
-        const auto last = line.find_last_not_of(" \t\r\n");
-        line = line.substr(first, last - first + 1);
-        if (line.rfind("builtin ", 0) == 0) {
-            const std::string value = toLower(trim(line.substr(8)));
-            return value == "true" || value == "1";
-        }
-    }
-    return false;
 }
 
 std::vector<std::string> Kernel::installedPackageNames() const {
@@ -482,24 +563,59 @@ void Kernel::boot() {
     }
     SYSTEM_INFO sysInfo;
     GetNativeSystemInfo(&sysInfo);
-    logs::log("System booted. Version: " + std::string(kProgramVersion) + ", Windows: " + detectWindowsVersion() + ", Arch: " + cpuArchName(sysInfo.wProcessorArchitecture));
+    logs::log("System booted. Version: " + std::string(kJojoVersion) + ", Windows: " + detectWindowsVersion() + ", Arch: " + cpuArchName(sysInfo.wProcessorArchitecture));
     const auto packageDirectory = JojoPaths::installedPackageRepositoryDirectory();
     const auto installedNames = installedPackageNames();
     const auto installedSet = std::set<std::string>(installedNames.begin(), installedNames.end());
     try {
         std::filesystem::create_directories(packageDirectory);
+        const auto legacyPackageDirectory = JojoPaths::modulesDirectory() / "package_repo";
+        if (std::filesystem::exists(legacyPackageDirectory)) {
+            std::vector<std::filesystem::path> legacyPackages;
+            for (const auto& entry : std::filesystem::directory_iterator(legacyPackageDirectory)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".pkg") {
+                    legacyPackages.push_back(entry.path());
+                }
+            }
+            std::sort(legacyPackages.begin(), legacyPackages.end());
+            std::set<std::string> migratedNames;
+            for (const auto& packageFile : legacyPackages) {
+                const std::string manifestName = packageManifestName(packageFile);
+                if (manifestName.empty() || installedSet.count(manifestName) == 0 ||
+                    !migratedNames.insert(manifestName).second) {
+                    continue;
+                }
+                const auto destination = packageDirectory / packageFile.filename();
+                if (std::filesystem::exists(destination)) continue;
+                std::error_code migrationError;
+                std::filesystem::rename(packageFile, destination, migrationError);
+                if (migrationError) {
+                    logs::log("Could not migrate installed module '" + manifestName + "': " +
+                        migrationError.message());
+                    Console::errormsg("MODULE_ERROR", "Could not migrate installed module '" +
+                        manifestName + "': " + migrationError.message());
+                }
+            }
+        }
         std::vector<std::filesystem::path> packageFiles;
         for (const auto& entry : std::filesystem::directory_iterator(packageDirectory)) {
+            if (entry.is_symlink()) continue;
             if (entry.is_regular_file() && entry.path().extension() == ".pkg") {
                 packageFiles.push_back(entry.path());
+            } else if (entry.is_directory()) {
+                const auto manifest = entry.path() / "module.pkg";
+                if (!std::filesystem::is_symlink(manifest) &&
+                    std::filesystem::is_regular_file(manifest) &&
+                    toLower(entry.path().filename().string()) == packageManifestName(manifest)) {
+                    packageFiles.push_back(manifest);
+                }
             }
         }
         std::sort(packageFiles.begin(), packageFiles.end());
         for (const auto& packageFile : packageFiles) {
             const std::string manifestName = packageManifestName(packageFile);
             const bool enabledByList = !manifestName.empty() && installedSet.count(manifestName) != 0;
-            const bool builtIn = packageHasBuiltinFlag(packageFile);
-            if ((enabledByList || builtIn) && modules.count(manifestName) == 0) {
+            if (enabledByList && modules.count(manifestName) == 0) {
                 if (!loadModulePackage(packageFile.string())) {
                     logs::log("Installed module failed to load: " + packageFile.string());
                 }
@@ -509,7 +625,6 @@ void Kernel::boot() {
         logs::log("Module scan failed during boot: " + std::string(error.what()));
         Console::errormsg("MODULE_ERROR", "Could not scan installed modules: " + std::string(error.what()));
     }
-    loadConfig();
 }
 
 bool Kernel::loadModulePackage(const std::string& packagePath) {
@@ -520,6 +635,8 @@ bool Kernel::loadModulePackage(const std::string& packagePath) {
         std::string name;
         std::string description;
         std::vector<std::string> body;
+        std::string executable;
+        std::string script;
     };
     std::string moduleName;
     std::string moduleVersion = "1.0.0";
@@ -544,6 +661,19 @@ bool Kernel::loadModulePackage(const std::string& packagePath) {
         }
         if (line.rfind("description ", 0) == 0) {
             moduleDescription = trim(line.substr(12));
+            currentCommand = nullptr;
+            continue;
+        }
+        if (line.rfind("exec ", 0) == 0) {
+            const Command definition = parseCommand(line);
+            if (definition.args.size() < 2 || definition.args.size() > 3) return false;
+            ModuleCommandDefinition command;
+            command.name = definition.args[0];
+            command.executable = definition.args[1];
+            if (definition.args.size() == 3) command.script = definition.args[2];
+            command.description = "Run " + command.executable +
+                (command.script.empty() ? "" : " " + command.script);
+            moduleCommands.push_back(std::move(command));
             currentCommand = nullptr;
             continue;
         }
@@ -581,7 +711,44 @@ bool Kernel::loadModulePackage(const std::string& packagePath) {
     }
 
     moduleName = toLower(moduleName);
-    if (moduleName.empty() || moduleCommands.empty() || modules.count(moduleName) != 0) return false;
+    if (moduleName.empty() || moduleCommands.empty() || modules.count(moduleName) != 0 ||
+        !std::isalnum(static_cast<unsigned char>(moduleName.front())) ||
+        !std::all_of(moduleName.begin(), moduleName.end(), [](unsigned char character) {
+            return std::isalnum(character) || character == '.' || character == '_' || character == '-';
+        })) return false;
+
+    const std::filesystem::path moduleDirectory =
+        std::filesystem::weakly_canonical(std::filesystem::path(packagePath).parent_path());
+    auto resolveModuleFile = [&moduleDirectory](const std::string& relative,
+        std::filesystem::path& resolved) {
+        if (relative.empty()) return false;
+        const std::filesystem::path relativePath(relative);
+        if (relativePath.is_absolute() || relativePath.has_root_name()) return false;
+        for (const auto& component : relativePath) {
+            if (component == "..") return false;
+        }
+        resolved = std::filesystem::weakly_canonical(moduleDirectory / relativePath);
+        const std::filesystem::path within = resolved.lexically_relative(moduleDirectory);
+        if (within.empty() || within.is_absolute() || *within.begin() == "..") return false;
+        return std::filesystem::is_regular_file(resolved);
+    };
+    for (const auto& command : moduleCommands) {
+        if (command.executable.empty()) continue;
+        const std::filesystem::path executablePath(command.executable);
+        const std::string executableExtension = toLower(executablePath.extension().string());
+        const bool executableIsPath = executablePath.has_parent_path() ||
+            executablePath.is_absolute() || executableExtension == ".exe";
+        if (executableIsPath) {
+            std::filesystem::path resolved;
+            if (!resolveModuleFile(command.executable, resolved)) return false;
+        } else if (command.executable.find_first_of("/\\:") != std::string::npos) {
+            return false;
+        }
+        if (!command.script.empty()) {
+            std::filesystem::path resolved;
+            if (!resolveModuleFile(command.script, resolved)) return false;
+        }
+    }
 
     std::unordered_map<std::string, bool> seenCommands;
     for (const auto& command : moduleCommands) {
@@ -604,8 +771,17 @@ bool Kernel::loadModulePackage(const std::string& packagePath) {
         const std::string commandName = toLower(command.name);
         const std::string description = command.description;
         const std::vector<std::string> body = command.body;
+        const std::string executable = command.executable;
+        const std::string scriptPath = command.script;
+        const std::string moduleDirectoryString = moduleDirectory.string();
         if (commands.find(commandName) == commands.end()) {
-            addCommand(commandName, [this, moduleName, description, body](const Command& commandArgs) {
+            addCommand(commandName, [this, moduleName, description, body, executable,
+                scriptPath, moduleDirectoryString](const Command& commandArgs) {
+                if (!executable.empty()) {
+                    runModuleProcess(moduleName, moduleDirectoryString, executable, scriptPath,
+                        commandArgs.args);
+                    return;
+                }
                 if (body.empty()) {
                     Console::println("\033[1;32m[" + moduleName + "]\033[0m " + description);
                     return;
@@ -644,9 +820,10 @@ bool Kernel::loadModulePackage(const std::string& packagePath) {
                 } catch (const std::exception& exception) {
                     Console::errormsg("MODULE_ERROR", moduleName + ": " + exception.what());
                 }
-            }, SystemState::GUEST, false, moduleName);
+            }, SystemState::GUEST, false, moduleName, !executable.empty());
         }
         info.commandNames.push_back(commandName);
+        manualPages[commandName] = description;
     }
     modules.emplace(moduleName, std::move(info));
     logs::log("Module '" + moduleName + "' loaded (" + moduleVersion + "): " + moduleDescription);
@@ -661,6 +838,8 @@ void Kernel::registerNetworkMonitor() {
 void Kernel::initCommands() {
     commands.clear();
     modules.clear();
+    manualPages.clear();
+    externalModuleCommands.clear();
     // core commands
     addCommand("login", [this](const Command& cmd) { cmdLogin(cmd); }, SystemState::LOGGED_OUT);
     addCommand("logout", [this](const Command& cmd) { cmdLogout(cmd); }, SystemState::GUEST);
@@ -685,8 +864,48 @@ void Kernel::initCommands() {
     addCommand("env", [this](const Command& cmd) { cmdEnv(cmd); }, SystemState::GUEST);
     addCommand("export", [this](const Command& cmd) { cmdExport(cmd); }, SystemState::GUEST);
     addCommand("unset", [this](const Command& cmd) { cmdUnset(cmd); }, SystemState::GUEST);
+    addCommand("rpl", [this](const Command& cmd) { cmdModules(cmd); }, SystemState::GUEST);
     addCommand("modules", [this](const Command& cmd) { cmdModules(cmd); }, SystemState::GUEST);
     addCommand("module", [this](const Command& cmd) { cmdModule(cmd); }, SystemState::GUEST);
+    addCommand("grep", [this](const Command& cmd) { cmdGrep(cmd); }, SystemState::GUEST);
+    addCommand("history", [this](const Command& cmd) { cmdHistory(cmd); }, SystemState::LOGGED_OUT);
+    addCommand("jobs", [this](const Command& cmd) { cmdJobs(cmd); }, SystemState::GUEST);
+    addCommand("kill", [this](const Command& cmd) { cmdKill(cmd); }, SystemState::GUEST);
+    addCommand("man", [this](const Command& cmd) { cmdMan(cmd); }, SystemState::LOGGED_OUT);
+
+    manualPages = {
+        {"login", "login <username> <password> - Start a JOJO session."},
+        {"logout", "logout - End the current JOJO session."},
+        {"help", "help [-e] - List commands and common error codes."},
+        {"echo", "echo <text> [count] - Print text; output can be piped or redirected."},
+        {"calc", "calc <integer> <+|-|*|/> <integer> - Evaluate an integer expression."},
+        {"read", "read <file> - Read a file inside the active virtual filesystem boundary."},
+        {"write", "write <file> <text...> - Write a file inside the active virtual filesystem boundary."},
+        {"append", "append <file> <text...> - Append text inside the active virtual filesystem boundary."},
+        {"ls", "ls - List the current virtual directory."},
+        {"cd", "cd <directory> - Change the virtual working directory."},
+        {"ps", "ps - List Windows processes."},
+        {"grep", "grep [-i] <text> - Print input lines containing text; use after a pipe."},
+        {"history", "history - Show saved command history."},
+        {"jobs", "jobs - List background external module processes."},
+        {"kill", "kill <job-id> - Terminate a background external module process."},
+        {"man", "man <command> - Show help for one command."},
+        {"install", "install <name|#index> - Install a repository module (root/admin only)."},
+        {"uninstall", "uninstall <name> - Unload and remove a module (root/admin only)."},
+        {"rpl", "rpl [-l|-i <name>|-load <file>|-unload <name>] - Repository Packages Loader."},
+        {"modules", "Legacy alias for rpl -l."},
+        {"module", "Legacy alias for rpl -i/-load/-unload."},
+        {"user", "user <add|remove|list> [username] - Manage users (root/admin only)."},
+        {"passwd", "passwd <new-password> - Change the current user's password."},
+        {"whoiam", "whoiam - Show the current user."},
+        {"env", "env - Show environment variables."},
+        {"export", "export <name>=<value> - Set an environment variable."},
+        {"unset", "unset <name> - Remove an environment variable."},
+        {"time", "time - Show system uptime and time since last boot."},
+        {"root", "root <password> - Switch to root user (admin only)."},
+        {"procctl", "procctl <pid> <priority|suspend|resume|terminate> - Control a Windows process (admin only)."},
+        {"logaccess", "logaccess <true|false> - Enable or disable command logging (admin only)."}
+    };
 
     // let modules register their own commands
     if (fileSystem) fileSystem->registerCommands(this);
@@ -784,11 +1003,141 @@ bool Kernel::userExists(const std::string& login) const { //check if user with g
 void Kernel::run() { //main loop of the kernel
     std::string input;
     while (true) {
-        std::cout << Console::buildPrompt("", systemState, currentUser);
-        if (!std::getline(std::cin, input)) break;   // EOF / закритий stdin
+        const std::string prompt = Console::buildPrompt("", systemState, currentUser);
+        if (!readInteractiveLine(prompt, input)) break;
+        if (!input.empty()) {
+            Command entered = parseCommand(input);
+            const std::string historyEntry = entered.name == "login" ?
+                "login <credentials redacted>" : input;
+            commandHistory.push_back(historyEntry);
+            if (commandHistory.size() > 1000) commandHistory.erase(commandHistory.begin());
+            const auto historyPath = JojoPaths::applicationDirectory() / "data" / "log" / "commands.log";
+            std::error_code directoryError;
+            std::filesystem::create_directories(historyPath.parent_path(), directoryError);
+            if (directoryError) {
+                Console::errormsg("IO_ERROR", "Could not create command-history directory: " +
+                    directoryError.message());
+            } else {
+                std::ofstream historyOutput(historyPath, std::ios::trunc);
+                if (!historyOutput) {
+                    Console::errormsg("IO_ERROR", "Could not save command history.");
+                } else {
+                    for (const auto& entry : commandHistory) historyOutput << entry << "\n";
+                    if (!historyOutput) Console::errormsg("IO_ERROR", "Could not save command history.");
+                }
+            }
+        }
         if (input == "exit") break;
         if (input.empty()) continue;
         executeLine(input);
+        if (restartRequested) break;
+    }
+}
+
+bool Kernel::readInteractiveLine(const std::string& prompt, std::string& input) {
+    if (_isatty(_fileno(stdin)) == 0) {
+        std::cout << prompt;
+        return static_cast<bool>(std::getline(std::cin, input));
+    }
+
+    std::cout << prompt;
+    input.clear();
+    std::size_t historyPosition = commandHistory.size();
+    const std::string editablePrompt = prompt;
+    while (true) {
+        const int key = _getch();
+        if (key == 13) {
+            std::cout << "\n";
+            return true;
+        }
+        if (key == 26) {
+            std::cout << "\n";
+            return false;
+        }
+        if (key == 3) {
+            std::cout << "^C\n";
+            input.clear();
+            return true;
+        }
+        if (key == 0 || key == 224) {
+            const int navigation = _getch();
+            if (navigation == 72 && historyPosition > 0) {
+                --historyPosition;
+                input = commandHistory[historyPosition];
+            } else if (navigation == 80 && historyPosition < commandHistory.size()) {
+                ++historyPosition;
+                input = historyPosition == commandHistory.size() ? "" : commandHistory[historyPosition];
+            } else {
+                continue;
+            }
+            std::cout << "\r" << editablePrompt << input << "  ";
+            std::cout << "\r" << editablePrompt << input;
+            continue;
+        }
+        if (key == 8) {
+            if (!input.empty()) {
+                input.pop_back();
+                std::cout << "\b \b";
+            }
+            continue;
+        }
+        if (key == 9 && input.find_first_of(" \t") == std::string::npos) {
+            std::vector<std::string> matches;
+            for (const auto& command : commands) {
+                if (command.first.rfind(toLower(input), 0) == 0) matches.push_back(command.first);
+            }
+            std::sort(matches.begin(), matches.end());
+            if (!matches.empty()) {
+                std::string completion = matches.front();
+                for (const auto& match : matches) {
+                    std::size_t index = 0;
+                    while (index < completion.size() && index < match.size() &&
+                        completion[index] == match[index]) ++index;
+                    completion.resize(index);
+                }
+                if (completion.size() > input.size()) {
+                    const std::string extension = completion.substr(input.size());
+                    input += extension;
+                    if (matches.size() == 1) input += " ";
+                    std::cout << extension;
+                    if (matches.size() == 1) std::cout << " ";
+                } else {
+                    std::cout << "\n";
+                    for (const auto& match : matches) std::cout << match << "  ";
+                    std::cout << "\n" << editablePrompt << input;
+                }
+            }
+            continue;
+        }
+        if (key >= 32 && key <= 126) {
+            input.push_back(static_cast<char>(key));
+            std::cout << static_cast<char>(key);
+        }
+    }
+}
+
+bool Kernel::readPassword(const std::string& prompt, std::string& input) {
+    std::cout << prompt;
+    input.clear();
+    if (_isatty(_fileno(stdin)) == 0) {
+        return static_cast<bool>(std::getline(std::cin, input));
+    }
+    while (true) {
+        const int key = _getch();
+        if (key == 13) {
+            std::cout << "\n";
+            return true;
+        }
+        if (key == 26 || key == 3) {
+            std::cout << "\n";
+            input.clear();
+            return false;
+        }
+        if (key == 8) {
+            if (!input.empty()) input.pop_back();
+        } else if (key >= 32 && key <= 126) {
+            input.push_back(static_cast<char>(key));
+        }
     }
 }
 
@@ -804,59 +1153,129 @@ bool Kernel::executeLine(const std::string& input) {
             if (inQuotes && character == quote) inQuotes = false;
             else if (!inQuotes) { inQuotes = true; quote = character; }
         }
-        if (inQuotes || index + 1 >= expandedInput.size()) continue;
-        if ((expandedInput[index] == '&' && expandedInput[index + 1] == '&') ||
-            (expandedInput[index] == '|' && expandedInput[index + 1] == '|')) {
+        if (inQuotes) continue;
+        if (index + 1 < expandedInput.size() &&
+            ((expandedInput[index] == '&' && expandedInput[index + 1] == '&') ||
+             (expandedInput[index] == '|' && expandedInput[index + 1] == '|'))) {
             parts.emplace_back(expandedInput.substr(start, index - start), expandedInput.substr(index, 2));
             start = index + 2;
             ++index;
+        } else if (expandedInput[index] == '&' || expandedInput[index] == '|') {
+            parts.emplace_back(expandedInput.substr(start, index - start),
+                std::string(1, expandedInput[index]));
+            start = index + 1;
         }
     }
     parts.emplace_back(expandedInput.substr(start), "");
 
     bool result = false;
     bool shouldRun = true;
-    for (const auto& part : parts) {
+    for (size_t partIndex = 0; partIndex < parts.size(); ++partIndex) {
+        std::vector<std::string> pipeline;
+        pipeline.push_back(parts[partIndex].first);
+        while (parts[partIndex].second == "|" && partIndex + 1 < parts.size()) {
+            ++partIndex;
+            pipeline.push_back(parts[partIndex].first);
+        }
+        const std::string connector = parts[partIndex].second;
+        const bool background = connector == "&";
         if (shouldRun) {
-            Command command = parseCommand(part.first);
-            const auto found = commands.find(command.name);
-            if (command.name.empty()) {
-                result = false;
-            } else if (found == commands.end()) {
-                Console::errormsg("UNKNOWN_COMMAND", "Type 'help' for available commands.");
-                result = false;
-            } else if (!authorizeCommand(found->second)) {
+            if (background && pipeline.size() != 1) {
+                Console::errormsg("INVALID_TARGET", "Background jobs cannot contain a pipeline.");
                 result = false;
             } else {
-                std::string outputPath;
-                std::vector<std::string> cleanArgs;
-                for (size_t index = 0; index < command.args.size(); ++index) {
-                    if (command.args[index] == "-to" && index + 1 < command.args.size()) outputPath = command.args[++index];
-                    else cleanArgs.push_back(command.args[index]);
-                }
-                command.args = std::move(cleanArgs);
-                const int errorsBefore = Console::errorCount();
-                std::string captured;
-                {
-                    std::unique_ptr<CoutRedirect> redirect;
-                    if (!outputPath.empty()) redirect = std::make_unique<CoutRedirect>();
-                    try {
-                        handleCommand(command);
-                    } catch (const std::exception& e) {
-                        Console::errormsg("INTERNAL", e.what());
+                bool pipelineSucceeded = true;
+                std::string pipelineInput;
+                for (size_t commandIndex = 0; commandIndex < pipeline.size(); ++commandIndex) {
+                    Command command = parseCommand(pipeline[commandIndex]);
+                    std::string outputPath;
+                    std::vector<std::string> cleanArgs;
+                    bool redirectionValid = true;
+                    bool hasRedirection = false;
+                    for (size_t index = 0; index < command.args.size(); ++index) {
+                        if (command.args[index] == "-to") {
+                            if (hasRedirection || index + 1 >= command.args.size() ||
+                                command.args[index + 1].empty()) {
+                                redirectionValid = false;
+                            } else {
+                                hasRedirection = true;
+                                outputPath = command.args[++index];
+                            }
+                        } else {
+                            cleanArgs.push_back(command.args[index]);
+                        }
                     }
-                    if (redirect) captured = redirect->str();
+                    command.args = std::move(cleanArgs);
+                    const bool redirectInPipeline = hasRedirection &&
+                        commandIndex + 1 < pipeline.size();
+                    const bool redirectAccessDenied = hasRedirection &&
+                        systemState == SystemState::LOGGED_OUT;
+                    const bool captureOutput = commandIndex + 1 < pipeline.size() ||
+                        (hasRedirection && !redirectAccessDenied);
+                    const int errorsBefore = Console::errorCount();
+                    std::string captured;
+                    {
+                        std::unique_ptr<CoutRedirect> redirect;
+                        if (captureOutput) redirect = std::make_unique<CoutRedirect>();
+                        std::unique_ptr<std::istringstream> inputStream;
+                        std::unique_ptr<CinRedirect> inputRedirect;
+                        if (commandIndex > 0) {
+                            inputStream = std::make_unique<std::istringstream>(pipelineInput);
+                            inputRedirect = std::make_unique<CinRedirect>(*inputStream);
+                        }
+                        pipelineInputActive = commandIndex > 0;
+                        const auto found = commands.find(command.name);
+                        if (!redirectionValid) {
+                            Console::errormsg("MISSING_ACTION", "Usage: <command> -to <file>");
+                        } else if (redirectInPipeline) {
+                            Console::errormsg("INVALID_TARGET",
+                                "Output redirection is only supported on the final command in a pipeline.");
+                        } else if (command.name.empty()) {
+                            Console::errormsg("MISSING_ACTION", "Command is empty.");
+                        } else if (found == commands.end()) {
+                            Console::errormsg("UNKNOWN_COMMAND", "Type 'help' for available commands.");
+                        } else if (background && (!found->second.externalProcess || hasRedirection)) {
+                            Console::errormsg("INVALID_TARGET",
+                                "Background jobs are supported for external module commands without -to.");
+                        } else if (redirectAccessDenied) {
+                            Console::errormsg("ACCES_DENIED", "Output redirection requires an active login.");
+                        } else if (!authorizeCommand(found->second)) {
+                            // The authorization helper reports the denial.
+                        } else {
+                            const bool previousBackground = launchInBackground;
+                            launchInBackground = background;
+                            try {
+                                handleCommand(command);
+                            } catch (const std::exception& exception) {
+                                Console::errormsg("INTERNAL", exception.what());
+                            }
+                            launchInBackground = previousBackground;
+                        }
+                        if (redirect) captured = redirect->str();
+                        pipelineInputActive = false;
+                    }
+                    if (Console::errorCount() != errorsBefore) {
+                        pipelineSucceeded = false;
+                        if (captureOutput) {
+                            std::cout.write(captured.data(), static_cast<std::streamsize>(captured.size()));
+                        }
+                        break;
+                    }
+                    if (commandIndex + 1 < pipeline.size()) {
+                        pipelineInput = std::move(captured);
+                    } else if (hasRedirection && !redirectAccessDenied) {
+                        std::string error;
+                        if (!fileSystem->saveText(outputPath, captured, error)) {
+                            Console::errormsg("IO_ERROR", error);
+                        }
+                    }
+                    if (Console::errorCount() != errorsBefore) pipelineSucceeded = false;
                 }
-                if (!outputPath.empty()) {
-                    std::string error;
-                    if (!fileSystem->saveText(outputPath, captured, error))
-                        Console::errormsg("IO_ERROR", error);
-                }
-                result = Console::errorCount() == errorsBefore;
+                result = pipelineSucceeded;
             }
         }
-        if (part.second == "&&") shouldRun = result;
-        else if (part.second == "||") shouldRun = !result;
+        if (connector == "&&") shouldRun = result;
+        else if (connector == "||") shouldRun = !result;
         else shouldRun = true;
     }
     return result;
@@ -872,7 +1291,6 @@ bool Kernel::login(const std::string& username, const std::string& password) { /
                 systemState = SystemState::ADMIN;
             } else if (toLower(user.username) == "guest") {
                 systemState = SystemState::GUEST;
-                logs::log("User '" + currentUsername() + "' logged in as guest.");
             } else if (user.hasRoot) {
                 systemState = SystemState::ROOT;
             } else {
@@ -900,6 +1318,7 @@ bool Kernel::login(const std::string& username, const std::string& password) { /
             }
             Console::println("");
             uptime.onLogin();
+            loadConfigForUser(username);
             return true;
         }
     }
@@ -924,11 +1343,15 @@ void Kernel::handleCommand(const Command& cmd) { //handle incoming commands
 }
 
 void Kernel::addCommand(const std::string& name, std::function<void(const Command&)> handler, //
-                       SystemState minState, bool requireRoot, const std::string& moduleName) {
-    CommandEntry entry{std::move(handler), minState, requireRoot, moduleName};
-    const auto inserted = commands.emplace(toLower(name), std::move(entry));
+                       SystemState minState, bool requireRoot, const std::string& moduleName,
+                       bool externalProcess) {
+    const std::string commandName = toLower(name);
+    CommandEntry entry{std::move(handler), minState, requireRoot, moduleName, externalProcess};
+    const auto inserted = commands.emplace(commandName, std::move(entry));
     if (!inserted.second) {
         logs::log("Command registration rejected because '" + toLower(name) + "' is already registered.");
+    } else if (externalProcess) {
+        externalModuleCommands.insert(commandName);
     }
 }
 
@@ -994,6 +1417,12 @@ void Kernel::cmdHelp(const Command& cmd) {
     Console::println("  root list - Show users with root rights");
     Console::println("  modules [info <name>] - List loaded package modules");
     Console::println("  module load|unload <file-or-name> - Manage modules (root/admin)");
+    Console::println("  man <command> - Show a command's manual page");
+    Console::println("  history - Show entered command history");
+    Console::println("  <command> | grep [-i] <text> - Filter command output");
+    Console::println("  <external-module-command> & - Start an external module job");
+    Console::println("  jobs - List background module jobs");
+    Console::println("  kill <job-id> - Terminate a background module job");
     Console::println("  user add <username> <password> [--admin] - Create a new user (admin/root only)");
     Console::println("  user del <username> - Delete a user (admin/root only)");
     Console::println("  user list - List users (admin/root only)");
@@ -1011,6 +1440,8 @@ void Kernel::cmdHelp(const Command& cmd) {
     Console::println("  rm <file> - Remove file");
     Console::println("  rmdir <directory> - Remove directory recursively");
     Console::println("  ps - List running processes (duplicates shown as xN)");
+    Console::println("  time - Show real system date and clock");
+    Console::println("  time live - Update real system clock every second");
     Console::println("  time sys - Show system + session uptime");
     Console::println("  time <process> --process - Show process uptime");
     Console::println("  jojo --version - Show system information");
@@ -1036,6 +1467,68 @@ void Kernel::cmdHelp(const Command& cmd) {
 }
 
 void Kernel::cmdModules(const Command& cmd) {
+    if (!cmd.args.empty() && (cmd.args[0] == "-i" || cmd.args[0] == "--info")) {
+        if (cmd.args.size() != 2) {
+            Console::errormsg("MISSING_ACTION", "Usage: rpl -i <name>");
+            return;
+        }
+        const auto module = modules.find(toLower(cmd.args[1]));
+        if (module == modules.end()) {
+            Console::errormsg("NO_MODULE", "Module not found");
+            return;
+        }
+        Console::println(module->second.name + " @ " + module->second.version);
+        Console::println("Package: " + module->second.packagePath);
+        Console::println("Commands:");
+        for (const auto& command : module->second.commandNames) Console::println("  " + command);
+        return;
+    }
+    if (!cmd.args.empty() && (cmd.args[0] == "-l" || cmd.args[0] == "--list")) {
+        if (cmd.args.size() != 1) {
+            Console::errormsg("MISSING_ACTION", "Usage: rpl -l");
+            return;
+        }
+        if (modules.empty()) {
+            Console::println("No package modules loaded.");
+            return;
+        }
+        std::vector<std::string> names;
+        names.reserve(modules.size());
+        for (const auto& module : modules) names.push_back(module.first);
+        std::sort(names.begin(), names.end());
+        Console::println("Loaded modules:");
+        for (const auto& name : names) {
+            const auto& module = modules.at(name);
+            Console::println("  " + module.name + " @ " + module.version +
+                " (" + std::to_string(module.commandNames.size()) + " commands)");
+        }
+        return;
+    } else if (!cmd.args.empty() &&
+        (cmd.args[0] == "-load" || cmd.args[0] == "--load" ||
+         cmd.args[0] == "-unload" || cmd.args[0] == "--unload")) {
+        if (cmd.args.size() != 2) {
+            Console::errormsg("MISSING_ACTION", "Usage: rpl -load <file.pkg> | rpl -unload <name>");
+            return;
+        }
+        if (!canAccessRootArea()) {
+            Console::errormsg("ACCES_DENIED", "Loading or unloading modules requires root/admin rights");
+            return;
+        }
+        if (cmd.args[0].find("load") != std::string::npos && cmd.args[0] != "-unload" && cmd.args[0] != "--unload") {
+            if (!loadModulePackage(cmd.args[1])) {
+                Console::errormsg("INVALID_PACKAGE", "Module could not be loaded; check its manifest and command names");
+            }
+        } else {
+            instl.uninstall(cmd.args[1]);
+        }
+        return;
+    } else if (!cmd.args.empty() && (cmd.args[0] == "-h" || cmd.args[0] == "--help")) {
+        Console::println("Usage: rpl [-l|-i <name>|-load <file.pkg>|-unload <name>]");
+        return;
+    } else if (!cmd.args.empty()) {
+        Console::errormsg("MISSING_ACTION", "Usage: rpl [-l|-i <name>|-load <file.pkg>|-unload <name>]");
+        return;
+    }
     if (cmd.args.size() == 2 && toLower(cmd.args[0]) == "info") {
         const auto module = modules.find(toLower(cmd.args[1]));
         if (module == modules.end()) {
@@ -1068,6 +1561,134 @@ void Kernel::cmdModules(const Command& cmd) {
     }
 }
 
+void Kernel::cmdGrep(const Command& cmd) {
+    if (!pipelineInputActive) {
+        Console::errormsg("MISSING_ACTION", "Usage: <command> | grep [-i] <text>");
+        return;
+    }
+    bool ignoreCase = false;
+    size_t argumentIndex = 0;
+    if (!cmd.args.empty() && cmd.args[0] == "-i") {
+        ignoreCase = true;
+        argumentIndex = 1;
+    }
+    if (argumentIndex >= cmd.args.size()) {
+        Console::errormsg("MISSING_ACTION", "Usage: grep [-i] <text>");
+        return;
+    }
+
+    std::string search = cmd.args[argumentIndex];
+    auto normalize = [](std::string value) {
+        std::transform(value.begin(), value.end(), value.begin(),
+            [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        return value;
+    };
+    if (ignoreCase) search = normalize(std::move(search));
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        const std::string candidate = ignoreCase ? normalize(line) : line;
+        if (candidate.find(search) != std::string::npos) Console::println(line);
+    }
+}
+
+void Kernel::cmdHistory(const Command& cmd) {
+    if (!cmd.args.empty()) {
+        Console::errormsg("MISSING_ACTION", "Usage: history");
+        return;
+    }
+    if (commandHistory.empty()) {
+        Console::println("No command history.");
+        return;
+    }
+    for (size_t index = 0; index < commandHistory.size(); ++index) {
+        Console::println(std::to_string(index + 1) + "  " + commandHistory[index]);
+    }
+}
+
+void Kernel::cmdJobs(const Command& cmd) {
+    if (!cmd.args.empty()) {
+        Console::errormsg("MISSING_ACTION", "Usage: jobs");
+        return;
+    }
+    if (backgroundJobs.empty()) {
+        Console::println("No background jobs.");
+        return;
+    }
+    for (auto& job : backgroundJobs) {
+        if (!job.completed && job.child.process) {
+            const DWORD status = WaitForSingleObject(job.child.process, 0);
+            if (status == WAIT_OBJECT_0) {
+                if (!GetExitCodeProcess(job.child.process, &job.exitCode)) {
+                    Console::errormsg("PROCESS_ERROR", "Could not read job exit code.");
+                }
+                if (job.outputReader.joinable()) job.outputReader.join();
+                WindowsProcess::close(job.child);
+                job.completed = true;
+            } else if (status == WAIT_FAILED) {
+                Console::errormsg("PROCESS_ERROR", "Could not inspect job " +
+                    std::to_string(job.id) + ".");
+            }
+        }
+        if (job.completed) {
+            Console::println("[" + std::to_string(job.id) + "] Done (exit " +
+                std::to_string(job.exitCode) + ") " + job.command);
+        } else {
+            Console::println("[" + std::to_string(job.id) + "] Running " + job.command);
+        }
+    }
+}
+
+void Kernel::cmdKill(const Command& cmd) {
+    if (cmd.args.size() != 1) {
+        Console::errormsg("MISSING_ACTION", "Usage: kill <job-id>");
+        return;
+    }
+    unsigned long id = 0;
+    try {
+        size_t consumed = 0;
+        id = std::stoul(cmd.args[0], &consumed);
+        if (consumed != cmd.args[0].size() || id == 0) throw std::invalid_argument("job id");
+    } catch (const std::exception&) {
+        Console::errormsg("INVALID_TARGET", "Job ID must be a positive integer.");
+        return;
+    }
+    const auto found = std::find_if(backgroundJobs.begin(), backgroundJobs.end(),
+        [id](const BackgroundJob& job) { return job.id == id; });
+    if (found == backgroundJobs.end() || found->completed || !found->child.process) {
+        Console::errormsg("NO_MEMBER_FOUND", "Background job not found or already completed.");
+        return;
+    }
+    if (!TerminateProcess(found->child.process, 1)) {
+        Console::errormsg("PROCESS_ERROR", "Could not terminate job " + std::to_string(id) +
+            " (Windows error " + std::to_string(GetLastError()) + ").");
+        return;
+    }
+    WaitForSingleObject(found->child.process, INFINITE);
+    if (found->outputReader.joinable()) found->outputReader.join();
+    found->exitCode = 1;
+    found->completed = true;
+    WindowsProcess::close(found->child);
+    Console::println("Job " + std::to_string(id) + " terminated.");
+}
+
+void Kernel::cmdMan(const Command& cmd) {
+    if (cmd.args.size() != 1) {
+        Console::errormsg("MISSING_ACTION", "Usage: man <command>");
+        return;
+    }
+    const std::string name = toLower(cmd.args[0]);
+    if (commands.find(name) == commands.end()) {
+        Console::errormsg("UNKNOWN_COMMAND", "No command named '" + name + "'.");
+        return;
+    }
+    const auto manual = manualPages.find(name);
+    if (manual == manualPages.end() || manual->second.empty()) {
+        Console::println(name + " - No detailed manual page is available; try help.");
+        return;
+    }
+    Console::println(manual->second);
+}
+
 void Kernel::cmdModule(const Command& cmd) {
     if (cmd.args.size() != 2) {
         Console::errormsg("MISSING_ACTION", "Usage: module load <file.pkg> | module unload <name>");
@@ -1095,19 +1716,38 @@ bool Kernel::unloadModule(const std::string& name) {
     const std::string key = toLower(name);
     auto module = modules.find(key);
     if (module == modules.end()) return false;
-    const auto installedDirectory = std::filesystem::weakly_canonical(
-        JojoPaths::installedModulesDirectory());
-    const auto packagePath = std::filesystem::weakly_canonical(module->second.packagePath);
-    const auto relativePackage = packagePath.lexically_relative(installedDirectory);
-    if (!relativePackage.empty() && *relativePackage.begin() != "..") {
-        std::error_code error;
-        if (!std::filesystem::remove(packagePath, error) || error) {
-            logs::log("Could not remove installed module package '" + key + "': " + error.message());
+    for (auto& job : backgroundJobs) {
+        if (job.moduleName != key || job.completed || !job.child.process) continue;
+        DWORD status = WaitForSingleObject(job.child.process, 0);
+        if (status == WAIT_TIMEOUT) {
+            if (!TerminateProcess(job.child.process, 1) &&
+                WaitForSingleObject(job.child.process, 0) != WAIT_OBJECT_0) {
+                Console::errormsg("PROCESS_ERROR", "Could not stop background job " +
+                    std::to_string(job.id) + " while unloading module '" + key + "'.");
+                return false;
+            }
+            status = WaitForSingleObject(job.child.process, INFINITE);
+        }
+        if (status != WAIT_OBJECT_0) {
+            Console::errormsg("PROCESS_ERROR", "Could not wait for background job " +
+                std::to_string(job.id) + " while unloading module '" + key + "'.");
             return false;
         }
+        if (!GetExitCodeProcess(job.child.process, &job.exitCode)) {
+            Console::errormsg("PROCESS_ERROR", "Could not read background job exit code while unloading '" +
+                key + "'.");
+            return false;
+        }
+        if (job.outputReader.joinable()) job.outputReader.join();
+        WindowsProcess::close(job.child);
+        job.completed = true;
     }
     for (auto command = commands.begin(); command != commands.end();) {
-        if (command->second.moduleName == key) command = commands.erase(command);
+        if (command->second.moduleName == key) {
+            externalModuleCommands.erase(command->first);
+            manualPages.erase(command->first);
+            command = commands.erase(command);
+        }
         else ++command;
     }
     logs::log("Module '" + key + "' unloaded.");
@@ -1117,6 +1757,139 @@ bool Kernel::unloadModule(const std::string& name) {
 
 bool Kernel::unloadModulePackage(const std::string& name) {
     return unloadModule(name);
+}
+
+bool Kernel::runModuleProcess(const std::string& moduleName, const std::string& moduleDirectory,
+    const std::string& executable, const std::string& script,
+    const std::vector<std::string>& arguments) {
+    const std::filesystem::path moduleRoot = std::filesystem::weakly_canonical(moduleDirectory);
+    std::filesystem::path executablePath(executable);
+    const std::string executableExtension = toLower(executablePath.extension().string());
+    const bool executableIsPath = executablePath.has_parent_path() ||
+        executablePath.is_absolute() || executableExtension == ".exe";
+    if (executableIsPath) {
+        if (executablePath.is_absolute() || executablePath.has_root_name()) {
+            Console::errormsg("MODULE_ERROR", moduleName + ": executable path must be relative to the module directory.");
+            return false;
+        }
+        for (const auto& component : executablePath) {
+            if (component == "..") {
+                Console::errormsg("MODULE_ERROR", moduleName + ": executable path escapes its module directory.");
+                return false;
+            }
+        }
+        executablePath = std::filesystem::weakly_canonical(moduleRoot / executablePath);
+        const auto within = executablePath.lexically_relative(moduleRoot);
+        if (within.empty() || within.is_absolute() || *within.begin() == ".." ||
+            !std::filesystem::is_regular_file(executablePath)) {
+            Console::errormsg("MODULE_ERROR", moduleName + ": executable is missing or outside its module directory.");
+            return false;
+        }
+    }
+
+    std::filesystem::path scriptPath;
+    if (!script.empty()) {
+        const std::filesystem::path relativeScript(script);
+        if (relativeScript.is_absolute() || relativeScript.has_root_name()) {
+            Console::errormsg("MODULE_ERROR", moduleName + ": script path must be relative to the module directory.");
+            return false;
+        }
+        for (const auto& component : relativeScript) {
+            if (component == "..") {
+                Console::errormsg("MODULE_ERROR", moduleName + ": script path escapes its module directory.");
+                return false;
+            }
+        }
+        scriptPath = std::filesystem::weakly_canonical(moduleRoot / relativeScript);
+        const auto within = scriptPath.lexically_relative(moduleRoot);
+        if (within.empty() || within.is_absolute() || *within.begin() == ".." ||
+            !std::filesystem::is_regular_file(scriptPath)) {
+            Console::errormsg("MODULE_ERROR", moduleName + ": script is missing or outside its module directory.");
+            return false;
+        }
+    }
+
+    const std::string executableName = toLower(std::filesystem::path(executable).filename().string());
+    bool isPython = executableName == "python" || executableName == "python.exe";
+    if (!isPython && executableName.rfind("python", 0) == 0) {
+        std::string version = executableName.substr(6);
+        if (version.size() >= 4 && version.substr(version.size() - 4) == ".exe") {
+            version.resize(version.size() - 4);
+        }
+        isPython = !version.empty() && version.front() == '3' &&
+            std::all_of(version.begin(), version.end(), [](unsigned char character) {
+                return std::isdigit(character) || character == '.';
+            });
+    }
+    std::string processExecutable = executableIsPath ? executablePath.string() : executable;
+    bool usePythonLauncher = false;
+    if (isPython && !executableIsPath) {
+        std::string pythonError;
+        processExecutable = findPythonExecutable(executable, usePythonLauncher, pythonError);
+        if (processExecutable.empty()) {
+            Console::errormsg("MODULE_ERROR", moduleName + ": " + pythonError);
+            return false;
+        }
+    }
+    std::vector<std::string> childArguments;
+    if (usePythonLauncher) childArguments.push_back("-3");
+    if (isPython) childArguments.push_back("-u");
+    if (!scriptPath.empty()) childArguments.push_back(scriptPath.string());
+    childArguments.insert(childArguments.end(), arguments.begin(), arguments.end());
+
+    WindowsProcess::ChildProcess child;
+    std::string error;
+    if (!WindowsProcess::start(processExecutable,
+            childArguments, moduleRoot.string(), child, error)) {
+        Console::errormsg("MODULE_ERROR", moduleName + ": " + error);
+        return false;
+    }
+
+    if (launchInBackground) {
+        const unsigned int jobId = nextJobId++;
+        BackgroundJob job{};
+        job.id = jobId;
+        job.moduleName = moduleName;
+        job.command = moduleName + " " + executable;
+        job.child = child;
+        try {
+            job.outputReader = std::thread([output = child.output]() {
+                std::string outputError;
+                if (!WindowsProcess::drainOutput(output, nullptr, outputError)) {
+                    Console::errormsg("PROCESS_ERROR", outputError);
+                }
+            });
+        } catch (const std::system_error& exception) {
+            TerminateProcess(child.process, 1);
+            WaitForSingleObject(child.process, INFINITE);
+            std::string ignoredError;
+            WindowsProcess::drainOutput(child.output, nullptr, ignoredError);
+            WindowsProcess::close(child);
+            Console::errormsg("PROCESS_ERROR", "Could not create background job: " +
+                std::string(exception.what()));
+            return false;
+        }
+        Console::println("[" + std::to_string(jobId) + "] started (PID " +
+            std::to_string(child.processId) + ")");
+        backgroundJobs.push_back(std::move(job));
+        return true;
+    }
+
+    WindowsProcess::Result result;
+    const bool outputRead = WindowsProcess::drainOutput(child.output, &result.output, error);
+    const bool processWait = WindowsProcess::wait(child, result.exitCode, error);
+    WindowsProcess::close(child);
+    std::cout.write(result.output.data(), static_cast<std::streamsize>(result.output.size()));
+    if (!outputRead || !processWait) {
+        Console::errormsg("PROCESS_ERROR", moduleName + ": " + error);
+        return false;
+    }
+    if (result.exitCode != 0) {
+        Console::errormsg("MODULE_ERROR", moduleName + ": process exited with code " +
+            std::to_string(result.exitCode));
+        return false;
+    }
+    return true;
 }
 
 void Kernel::cmdEnv(const Command& cmd) {
@@ -1542,15 +2315,87 @@ void Kernel::cmdProcesses(const Command& cmd) { //list running processes, showin
 }
 
 void Kernel::cmdJojo(const Command& cmd) {
+    if (systemState == SystemState::LOGGED_OUT) {
+        Console::errormsg("MISSING_ACTION", "JOJO: login is required");
+        return;
+    }
+    if (cmd.args.empty()) {
+        Console::errormsg("MISSING_ACTION", "Usage: jojo --version|--restart|--preserve-root|--no-preserve-root");
+        return;
+    }
+
+    std::string password;
+    if (!readPassword("Password: ", password) || password.empty()) {
+        Console::errormsg("ACCES_DENIED", "JOJO: password confirmation canceled");
+        return;
+    }
+    if (hashPassword(password) != currentUser->passwordHash) {
+        Console::errormsg("ACCES_DENIED", "JOJO: invalid password");
+        return;
+    }
+
     if (!cmd.args.empty() && cmd.args[0] == "--version") {
         printVersionPage();
         return;
     }
+    if (cmd.args.size() == 1 && cmd.args[0] == "--restart") {
+        restartRequested = true;
+        Console::println("Restarting JOJO safely...");
+        return;
+    }
+    if (cmd.args.size() == 1 && cmd.args[0] == "--preserve-root") {
+        setPreserveRoot(true);
+        Console::println("Preserve-root protection enabled.");
+        return;
+    }
+    if (cmd.args.size() == 1 && cmd.args[0] == "--no-preserve-root") {
+        setPreserveRoot(false);
+        Console::println("Preserve-root protection disabled.");
+        return;
+    }
 
-    Console::errormsg("MISSING_ACTION", "Usage: jojo --version");
+    Console::errormsg("MISSING_ACTION", "Usage: jojo --version|--restart|--preserve-root|--no-preserve-root");
 }
 
 void Kernel::timeof(const Command& cmd) { //time sys shows system uptime and session uptime, time <process> --process shows process uptime
+    if (cmd.args.empty()) {
+        time_t now = time(nullptr);
+        tm local{};
+        if (localtime_s(&local, &now) == 0) {
+            char buffer[64];
+            if (strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &local) != 0) {
+                Console::println(std::string("Real system time: ") + buffer);
+                return;
+            }
+        }
+        Console::println("Real system time unavailable.");
+        return;
+    }
+    if (cmd.args.size() == 1 && cmd.args[0] == "live") {
+        if (_isatty(_fileno(stdin)) == 0) {
+            time_t now = time(nullptr);
+            tm local{};
+            char buffer[64] = {};
+            if (localtime_s(&local, &now) == 0) strftime(buffer, sizeof(buffer), "%H:%M:%S", &local);
+            Console::println(std::string("Live system time: ") + buffer);
+            return;
+        }
+        Console::println("Press Q or ESC to stop live clock.");
+        while (true) {
+            if (_kbhit()) {
+                const int key = _getch();
+                if (key == 27 || key == 'q' || key == 'Q' || key == 3) break;
+            }
+            time_t now = time(nullptr);
+            tm local{};
+            char buffer[64] = {};
+            if (localtime_s(&local, &now) == 0) strftime(buffer, sizeof(buffer), "%H:%M:%S", &local);
+            std::cout << "\rLive system time: " << buffer << std::flush;
+            Sleep(1000);
+        }
+        std::cout << "\n";
+        return;
+    }
     if (!cmd.args.empty() && cmd.args.back() == "--process") {
         if (cmd.args.size() < 2) {
             Console::errormsg("MISSING_ACTION", "Usage: time <process> --process");
@@ -1639,7 +2484,7 @@ void Kernel::printVersionPage() const { //print version information
     Console::println("\033[1;36m|                                                       |\033[0m");
     Console::println("\033[1;36m+======================================================+\033[0m");
     Console::println("\033[1mProgram\033[0m");
-    Console::println(std::string("  Version          : v") + kProgramVersion);
+    Console::println(std::string("  Version          : v") + kJojoVersion);
     Console::println("  Runtime mode     : normal");
     Console::println("");
     Console::println("\033[1mComputer\033[0m");
@@ -1718,23 +2563,32 @@ std::string Kernel::currentPathLabel() const {
 }
 
 void Kernel::loadConfig() {
-    const auto configPath = JojoPaths::startupConfiguration();
-    if (!std::filesystem::exists(configPath)) return;
+    loadConfigForUser(currentUser ? currentUser->username : "");
+}
 
-    std::ifstream input(configPath);
-    if (!input) {
-        Console::errormsg("CONFIG_ERROR", "Could not read startup configuration: " + configPath.string());
-        return;
-    }
-    std::string line;
-    size_t lineNumber = 0;
-    while (std::getline(input, line)) {
-        ++lineNumber;
-        const auto first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos || line[first] == '#') continue;
-        if (!executeLine(line.substr(first))) {
-            logs::log("Startup configuration command failed at line " +
-                std::to_string(lineNumber) + ".");
+void Kernel::loadConfigForUser(const std::string& username) {
+    const std::vector<std::filesystem::path> paths = {
+        JojoPaths::startupConfiguration(),
+        username.empty() ? std::filesystem::path{} : JojoPaths::userStartupConfiguration(username)
+    };
+    for (const auto& configPath : paths) {
+        if (configPath.empty() || !std::filesystem::exists(configPath)) continue;
+        std::ifstream input(configPath);
+        if (!input) {
+            Console::errormsg("CONFIG_ERROR", "Could not read startup configuration: " + configPath.string());
+            continue;
+        }
+        Console::println("Loading startup config: " + configPath.filename().string());
+        std::string line;
+        size_t lineNumber = 0;
+        while (std::getline(input, line)) {
+            ++lineNumber;
+            const auto first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos || line[first] == '#') continue;
+            if (!executeLine(line.substr(first))) {
+                logs::log("Startup configuration command failed at line " +
+                    std::to_string(lineNumber) + " in " + configPath.string() + ".");
+            }
         }
     }
 }
@@ -1875,6 +2729,19 @@ void Kernel::cmdProcctl(const Command& cmd) {
 
 bool Kernel::canAccessRootArea() const { //check if user can access root area, which is either admin or has root rights
     return systemState == SystemState::ADMIN || systemState == SystemState::ROOT;
+}
+
+void Kernel::setPreserveRoot(bool enabled) {
+    preserveRoot = enabled;
+    if (fileSystem) fileSystem->syncToPermissions();
+}
+
+bool Kernel::preserveRootEnabled() const {
+    return preserveRoot;
+}
+
+bool Kernel::shouldRestart() const {
+    return restartRequested;
 }
 
 std::string Kernel::currentUsername() const { //get current username or empty string if not logged in

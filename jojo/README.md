@@ -1,4 +1,4 @@
-# JOJO OS 0.4.0-rc1
+# JOJO OS 0.4.0
 
 JOJO — модульний прототип операційної системи з командним інтерфейсом, який
 працює як консольна програма Windows. Це не завантажувальний образ ОС: ядро та
@@ -27,7 +27,7 @@ build.bat
 Еквівалентна команда для ручної збірки:
 
 ```bat
-g++ -std=c++17 -Wall -Wextra -O2 -static -static-libgcc -static-libstdc++ src\main.cpp src\kernel.cpp src\console.cpp src\filesystem.cpp src\nano.cpp src\script.cpp src\network_monitor.cpp src\instalator_tool.cpp src\sysctl.cpp -o build\jojo.exe -lbcrypt
+g++ -std=c++17 -Wall -Wextra -O2 -static -static-libgcc -static-libstdc++ src\main.cpp src\kernel.cpp src\console.cpp src\filesystem.cpp src\nano.cpp src\script.cpp src\network_monitor.cpp src\instalator_tool.cpp src\sysctl.cpp src\windows_process.cpp -o build\jojo.exe -lbcrypt
 ```
 
 ## Перший вхід
@@ -88,24 +88,43 @@ git clone https://host/owner/repository.git my-copy
 
 ## Модулі та пакети
 
-Ядро реєструє обробники команд із зазначенням рівня доступу. Модулі `.pkg` —
-виконувані скриптові функції JOJO. Модулі скануються під час запуску, але
-активуються лише якщо їхні назви є в
-`modules\installed\installed_packages.txt` або маніфест
-містить `builtin true`; модульні команди виконують тіла функцій у межах
+Основний інтерфейс завантажувача пакетів тепер називається `rpl`
+(Repository Packages Loader). Приклади: `rpl -l`, `rpl -i <name>`,
+`rpl -load <file.pkg>` і `rpl -unload <name>`. Старі назви `modules` і
+`module` залишені як сумісні псевдоніми.
+
+Ядро реєструє обробники команд із зазначенням рівня доступу. Маніфест `module.pkg`
+описує модуль: це можуть бути скриптові функції JOJO або окремі C++/Python
+програми. Під час запуску ядро активує лише модулі, чиї назви є в
+`modules\installed\installed_packages.txt`;
+наявність пакета в репозиторії або прапор `builtin true` сама по собі не
+активує модуль. Модульні команди виконують тіла функцій у межах
 поточних прав користувача. Нові C++-модулі не
 потрібно додавати до ядра через `#include` або перелік файлів збірки. Команди
 `modules` і `modules info <name>` показують завантажені модулі.
 
 Root/admin встановлює модулі за назвою (`install <name>`) або індексом зі
 списку (`install #N`), а видаляє командою `uninstall <name>` (або
-`module unload <name>`). Файли встановлених модулів зберігаються в
-`modules\package_repo`, а список увімкнених пакетів — у
-`modules\installed\installed_packages.txt`. Каталог із вихідними пакетами
-`modules\repository` не змінюється. Конфлікти імен команд відхиляються.
-Скриптовий модуль не є ізольованою пісочницею: його команди виконуються з
-правами користувача, який їх викликав. Встановлюйте пакети лише з довіреного
-репозиторію.
+`module unload <name>`). Встановлений модуль має каталог
+`modules\<name>\module.pkg` і його код; список встановлених пакетів —
+`modules\installed\installed_packages.txt`. Репозиторій `repo\` відокремлений
+і не завантажується під час запуску. ZIP-пакети мають містити `module.pkg` у
+корені архіву; інсталятор перевіряє SHA-256, перевіряє шляхи та розпаковує
+через Windows `tar.exe`. Конфлікти імен команд відхиляються.
+
+Модуль може містити старі скриптові `command`-блоки або зовнішню команду:
+
+```text
+module logstats
+version 1.0.0
+description Login statistics from the JOJO history log
+exec logstats python main.py
+```
+
+`exec` запускає окремий процес без shell; аргументи команди JOJO стають
+аргументами програми, а Python запускається з `-u`. Скрипти й локальні `.exe`
+обмежені каталогом модуля. Це **не пісочниця**: дочірній процес має ті самі
+права Windows, що й JOJO. Встановлюйте код лише з довірених джерел.
 
 ### Запуск сервера репозиторію модулів
 
@@ -117,11 +136,11 @@ python package_server.py
 ```
 
 Сервер показує URL індексу, за замовчуванням
-`http://127.0.0.1:8080/index.json`. У JOJO під адміністратором або root задайте
-його командою:
+`http://127.0.0.1:8080/packages.json`. У JOJO під адміністратором або root
+задайте його командою:
 
 ```text
-repo set http://127.0.0.1:8080/index.json
+repo set http://127.0.0.1:8080/packages.json
 list
 install #2
 greet JOJO
@@ -135,24 +154,61 @@ uninstall hello
 нечислові та відсутні індекси відхиляються; повторіть `list`, якщо каталог
 репозиторію змінився.
 
-Сервер формує JSON-індекс з `.pkg`-файлів у `modules\repository`; додавання
-нового маніфесту автоматично робить пакет доступним. Щоб роздавати каталог
-через мережу, запустіть `python package_server.py --host 0.0.0.0 --port 8080
+Сервер читає `repo\packages.json` і віддає ZIP-пакети; `/index.json` лишився
+аліасом для сумісності. Пакувати модуль та оновлювати індекс можна так:
+
+```bat
+python jpm.py pack modules\logstats
+python jpm.py pack modules\sysmon
+```
+
+`jpm` додає ZIP, рахує SHA-256 і записує рядкові значення в `packages.json`.
+Щоб роздавати каталог через мережу, запустіть
+`python package_server.py --host 0.0.0.0 --port 8080
 --public-url https://ваш-домен` за проксі з HTTPS і задайте клієнту URL
-`https://ваш-домен/index.json`. Не виставляйте тестовий HTTP-сервер
+`https://ваш-домен/packages.json`. Не виставляйте тестовий HTTP-сервер
 безпосередньо в інтернет. Сервер репозиторію призначений для розробки;
 автентифікації, TLS і підпису пакетів у ньому немає.
 
-Можна також налаштувати публічний статичний GitHub-репозиторій з `index.json`
+Можна також налаштувати публічний статичний GitHub-репозиторій з `packages.json`
 та відносними URL пакетів. Команда `repo set https://github.com/OWNER/REPO`
 використовує гілку `main`; для іншої гілки чи піддиректорії передайте URL виду
 `https://github.com/OWNER/REPO/tree/BRANCH/PATH`. Індекс для сервера й індекс
-для GitHub використовують той самий формат; відносні посилання на `.pkg`
+для GitHub використовують той самий формат; відносні посилання на `.zip`
 працюють для обох способів.
 
+### Python-інструменти
+
+`logstats` підраховує успішні входи й невдалі спроби за `data\log\history.log`;
+`sysmon` показує CPU, RAM і диски через `psutil`. Використовуйте `sysmon --live`
+(або `sysmon -l`) для безперервного оновлення; натисніть `Q` або `Esc`, щоб
+безпечне зупинити монітор. Для `sysmon` встановіть
+runtime-залежність `python -m pip install -r requirements.txt`. Сервер, пакувальник
+і `logstats` використовують лише стандартну бібліотеку Python.
+Для модулів JOJO знаходить `python.exe` у `PATH`, у WindowsApps або через
+Python Launcher; якщо Python встановлено в іншому місці, задай змінну Windows
+`JOJO_PYTHON` повним шляхом до `python.exe`.
+
+Інтерактивна історія JOJO зберігається в `data\log\commands.log`; рядки входу
+заміщують облікові дані на маркер. Стрілки вгору/вниз переглядають історію,
+Tab доповнює назви команд. Пайпи на кшталт `ps | grep -i chrome` фільтрують
+вивід. `man <команда>` показує коротку довідку. Фоновий запуск через `&`,
+`jobs` і `kill <id>` доступний для зовнішніх команд модулів.
+
+Для тестів потрібні pytest і runtime-залежності:
+
+```bat
+python -m pip install -r requirements-dev.txt
+build.bat
+python -m pytest
+```
+
+Інтеграційні тести запускають `build\jojo.exe` через `subprocess` у тимчасовій
+копії каталогів програми, тому не змінюють робочі облікові записи й модулі.
+
 Формат маніфесту, аргументи функцій та обмеження скриптів описані в
-[SCRIPTING.md](./SCRIPTING.md). Приклад готового модуля є в
-[hello.pkg](./modules/repository/hello.pkg).
+[SCRIPTING.md](./SCRIPTING.md). Приклад скриптового модуля є в
+[module.pkg](./modules/hello/module.pkg).
 
 ## Мова скриптів
 
@@ -164,7 +220,7 @@ uninstall hello
 
 ## Стан релізу та відомі проблеми
 
-`0.4.0-rc1` — кандидат першого релізу для локального тестування, а не повноцінна
+`0.4.0` — реліз для локального тестування, а не повноцінна
 або безпечна для production операційна система. Це Windows-консольний прототип,
 не завантажувальне ядро. Паролі поки що зберігаються через `std::hash`, модулі
 не підписуються, а команда зміни пароля вводить пароль видимим текстом.
@@ -178,8 +234,11 @@ uninstall hello
 - `src\filesystem.cpp`, `src\filesystem.h` — обмежена віртуальна файлова
   система та інтеграція Git clone
 - `src\script.cpp`, `src\script.h` — обробник скриптів та API `j.*`
-- `modules\repository` — початкові `.pkg`-пакети та офлайн-індекс
-- `modules\installed`, `modules\cache` — runtime-модулі й кеш індексу
+- `modules\<name>\` — вихідні каталоги модулів з `module.pkg` і кодом
+- `repo\` — ZIP-пакети та офлайн-індекс `packages.json`
+- `modules\installed`, `modules\cache` — список активних модулів і кеш індексу
+- `jpm.py`, `modules\logstats`, `modules\sysmon` — пакувальник і приклади Python
+- `tests\` — pytest-тести утиліт і команд у тимчасовій копії даних
 - `config\startup.jojo`, `data\` — startup-конфігурація та локальні облікові дані
 - `package_server.py` — локальний сервер індексу та пакетів
 - `SCRIPTING.md` — довідник зі скриптової мови

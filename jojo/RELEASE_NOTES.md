@@ -1,4 +1,4 @@
-# JOJO 0.4.0-rc1
+# JOJO 0.4.0
 
 First release candidate for local testing. This is a Windows console OS
 prototype, not a bootable operating system or production-ready security

@@ -1,4 +1,4 @@
-# GitHub issue drafts for JOJO 0.4.0-rc1
+# GitHub issue drafts for JOJO 0.4.0
 
 These are proposed issue reports, not issues already filed. Copy each title and
 description into GitHub Issues and adjust priority to match the release plan.

@@ -4,17 +4,35 @@
     "version": "1.0.0",
     "description": "Example file helper commands implemented with the JOJO scripting API.",
     "entry": "file-tools",
-    "commands": "touch, showpath",
-    "filename": "file-tools.pkg",
-    "url": "http://127.0.0.1:8080/modules/file-tools.pkg"
+    "filename": "file-tools-1.0.0.zip",
+    "url": "http://127.0.0.1:8080/packages/file-tools-1.0.0.zip",
+    "sha256": "9af0c160e112bc12ea6fc171a1106471afe12c6143b44a2f2f74adc89118c8e3"
   },
   {
     "name": "hello",
     "version": "1.0",
     "description": "A small example module that demonstrates executable JOJO module scripts.",
     "entry": "hello",
-    "commands": "greet, greet-twice",
-    "filename": "hello.pkg",
-    "url": "http://127.0.0.1:8080/modules/hello.pkg"
+    "filename": "hello-1.0.zip",
+    "url": "http://127.0.0.1:8080/packages/hello-1.0.zip",
+    "sha256": "d89d919f1aad191a7bdaccedc4eabe12ce1dcdaba40ceed4ea8da6930c177d2e"
+  },
+  {
+    "name": "logstats",
+    "version": "1.0.0",
+    "description": "Count successful logins and failed attempts in the JOJO history log.",
+    "entry": "logstats",
+    "filename": "logstats-1.0.0.zip",
+    "url": "http://127.0.0.1:8080/packages/logstats-1.0.0.zip",
+    "sha256": "f1a73d4cb95e214899c94a6e58b289aaddcd946c5923b253f4e50ba8a149b042"
+  },
+  {
+    "name": "sysmon",
+    "version": "1.0.0",
+    "description": "Display CPU, memory, and disk usage with psutil.",
+    "entry": "sysmon",
+    "filename": "sysmon-1.0.0.zip",
+    "url": "http://127.0.0.1:8080/packages/sysmon-1.0.0.zip",
+    "sha256": "21337ba82d45b3dd917e5d82312c2504f1be5d7f4e5abcd50c25559e761211b3"
   }
 ]

@@ -84,7 +84,8 @@ namespace Console {
     
     void titlebar(const std::string& title) {
         Console::clear();
-        Console::println("\033[36mJOJO OS " + std::string(kProgramVersion) + "\033[0m");
+        Console::println("\033[36m" + std::string(kJojoProductName) + " " +
+            std::string(kJojoVersion) + "\033[0m");
         Console::println("Type 'help' to begin\n");
     }
     void colortxt(const std::string& text, const std::string& color) {

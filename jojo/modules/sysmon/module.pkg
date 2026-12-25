@@ -1,0 +1,4 @@
+module sysmon
+version 1.0.0
+description Display CPU, memory, and disk usage with psutil. Use --live to monitor continuously.
+exec sysmon python main.py

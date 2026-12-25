@@ -10,16 +10,17 @@ if errorlevel 1 (
 
 REM Compile
 if not exist build mkdir build
-g++ -std=c++17 -Wall -Wextra -O2 -static -static-libgcc -static-libstdc++ src\main.cpp src\kernel.cpp src\console.cpp src\filesystem.cpp src\nano.cpp src\script.cpp src\network_monitor.cpp src\instalator_tool.cpp src\sysctl.cpp -o build\jojo.exe -lbcrypt
+g++ -std=c++17 -Wall -Wextra -O2 -static -static-libgcc -static-libstdc++ src\main.cpp src\kernel.cpp src\console.cpp src\filesystem.cpp src\nano.cpp src\script.cpp src\network_monitor.cpp src\instalator_tool.cpp src\sysctl.cpp src\windows_process.cpp -o build\jojo.exe -lbcrypt
 if errorlevel 1 (
 	echo Build failed.
 	exit /b 1
 )
 
 if not exist build\modules mkdir build\modules
+if not exist build\repo mkdir build\repo
 if not exist build\config mkdir build\config
-xcopy /E /I /Y modules\repository build\modules\repository >nul
-copy /Y config\startup.jojo build\config\startup.jojo >nul
+xcopy /E /I /Y repo build\repo >nul
+copy /Y src\jojo\config\startup.jojo build\config\startup.jojo >nul
 
 echo Build complete!
 echo Launch build\jojo.exe to start JOJO OS.
