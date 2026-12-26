@@ -471,11 +471,6 @@ Kernel::Kernel() : currentUser(nullptr), systemState(SystemState::LOGGED_OUT),
     // attempt to load persisted users; fall back to defaults
     loadUsers();
     if (users.empty()) {
-        users = {
-            {"roman", hashPassword("1234"), true, false},
-            {"natalia", hashPassword("4321"), false, false},
-            {"guest", hashPassword("guest"), false, false}
-        };
         if (!saveUsers()) {
             Console::errormsg("IO_ERROR", "Could not initialize the user database");
         }
@@ -488,6 +483,7 @@ Kernel::Kernel() : currentUser(nullptr), systemState(SystemState::LOGGED_OUT),
                 commandHistory.begin() + static_cast<std::ptrdiff_t>(commandHistory.size() - 1000));
         }
     }
+    createStartupUsers();
 
     fileSystem = std::make_unique<FileSystem>(this);
     initCommands();
@@ -1373,12 +1369,24 @@ void Kernel::cmdLogin(const Command& cmd) { //handle login command
         return;
     }
 
-    if (cmd.args.size() < 2) {
-        Console::errormsg("", "Usage: login <username> <password>");
+    std::string username;
+    std::string password;
+
+    if (!cmd.args.empty()) {
+        username = cmd.args[0];
+    } else if (!readInteractiveLine("Username: ", username) || trim(username).empty()) {
+        Console::errormsg("MISSING_ACTION", "Login canceled.");
         return;
     }
 
-    if (login(cmd.args[0], cmd.args[1])) {
+    if (cmd.args.size() >= 2) {
+        password = cmd.args[1];
+    } else if (!readPassword("Password: ", password) || password.empty()) {
+        Console::errormsg("MISSING_ACTION", "Login canceled.");
+        return;
+    }
+
+    if (login(username, password)) {
         logs::log("User '" + currentUsername() + "' logged in.");
     }
 }
@@ -1406,7 +1414,7 @@ void Kernel::cmdLogout(const Command& cmd) { //handle logout command
 
 void Kernel::cmdHelp(const Command& cmd) {
     Console::println("Available commands:");
-    Console::println("  login <username> <password> - Login to the system");
+    Console::println("  login [username] [password] - Login (password is hidden when prompted)");
     Console::println("  logout - Logout from the system");
     Console::println("  help [-e] - Show this help message");
     Console::println("  whoiam - Show who is logged in");
@@ -1423,7 +1431,7 @@ void Kernel::cmdHelp(const Command& cmd) {
     Console::println("  <external-module-command> & - Start an external module job");
     Console::println("  jobs - List background module jobs");
     Console::println("  kill <job-id> - Terminate a background module job");
-    Console::println("  user add <username> <password> [--admin] - Create a new user (admin/root only)");
+    Console::println("  user add [username] [password] [--admin] - Create a new user (admin/root only)");
     Console::println("  user del <username> - Delete a user (admin/root only)");
     Console::println("  user list - List users (admin/root only)");
     Console::println("  where [text] - Search all visible files and directories");
@@ -2080,13 +2088,24 @@ void Kernel::cmdUser(const Command& cmd) {
             Console::errormsg("ACCES_DENIED", "user add requires admin/root rights");
             return;
         }
-        if (cmd.args.size() < 3) {
-            Console::errormsg("MISSING_ACTION", "Usage: user add <username> <password> [--admin]");
+        std::string username;
+        std::string password;
+        bool isAdmin = false;
+
+        if (cmd.args.size() >= 2) {
+            username = cmd.args[1];
+        } else if (!readInteractiveLine("Username: ", username) || trim(username).empty()) {
+            Console::errormsg("MISSING_ACTION", "User creation canceled.");
             return;
         }
-        std::string username = cmd.args[1];
-        std::string password = cmd.args[2];
-        bool isAdmin = false;
+
+        if (cmd.args.size() >= 3) {
+            password = cmd.args[2];
+        } else if (!readPassword("Password: ", password) || password.empty()) {
+            Console::errormsg("MISSING_ACTION", "User creation canceled.");
+            return;
+        }
+
         if (cmd.args.size() > 3 && (cmd.args[3] == "--admin" || toLower(cmd.args[3]) == "admin")) {
             isAdmin = true;
         }
@@ -2585,6 +2604,8 @@ void Kernel::loadConfigForUser(const std::string& username) {
             ++lineNumber;
             const auto first = line.find_first_not_of(" \t\r\n");
             if (first == std::string::npos || line[first] == '#') continue;
+            const std::string trimmedLine = trim(line.substr(first));
+            if (toLower(trimmedLine).rfind("user add ", 0) == 0) continue;
             if (!executeLine(line.substr(first))) {
                 logs::log("Startup configuration command failed at line " +
                     std::to_string(lineNumber) + " in " + configPath.string() + ".");
@@ -2593,8 +2614,32 @@ void Kernel::loadConfigForUser(const std::string& username) {
     }
 }
 
+void Kernel::createStartupUsers() {
+    const std::filesystem::path configPath = JojoPaths::startupConfiguration();
+    std::ifstream input(configPath);
+    if (!input) return;
+
+    std::string line;
+    while (std::getline(input, line)) {
+        const std::string trimmed = trim(line);
+        if (trimmed.empty() || trimmed[0] == '#') continue;
+        std::istringstream stream(trimmed);
+        std::string action;
+        std::string subAction;
+        std::string username;
+        std::string password;
+        std::string role;
+        stream >> action >> subAction >> username >> password >> role;
+        if (toLower(action) != "user" || toLower(subAction) != "add" ||
+            username.empty() || password.empty()) continue;
+        bool isAdmin = toLower(role) == "--admin" || toLower(role) == "admin";
+        if (!userExists(username)) addUser(username, password, isAdmin);
+    }
+}
+
 void Kernel::loadUsers() {
     users.clear();
+    bool removedTestUser = false;
     try {
         const std::filesystem::path p = JojoPaths::userDatabase();
         std::ifstream in(p);
@@ -2610,12 +2655,17 @@ void Kernel::loadUsers() {
             if (parts.size() >= 2) {
                 User u;
                 u.username = parts[0];
+                if (toLower(u.username) == "guest") {
+                    removedTestUser = true;
+                    continue;
+                }
                 u.passwordHash = parts[1];
                 u.isAdmin = (parts.size() > 2 && parts[2] == "1");
                 u.hasRoot = (parts.size() > 3 && parts[3] == "1");
                 users.push_back(u);
             }
         }
+        if (removedTestUser) saveUsers();
         logs::log("User data loaded. " + std::to_string(users.size()) + " users found.");
     } catch (const std::filesystem::filesystem_error& error) {
         logs::log("User database could not be read: " + std::string(error.what()));

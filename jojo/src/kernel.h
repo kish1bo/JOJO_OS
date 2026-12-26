@@ -119,6 +119,7 @@ private:
         const std::vector<std::string>& arguments);
     bool readInteractiveLine(const std::string& prompt, std::string& input);
     bool readPassword(const std::string& prompt, std::string& input);
+    void createStartupUsers();
     void loadConfigForUser(const std::string& username);
 
 public:

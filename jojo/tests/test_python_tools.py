@@ -123,8 +123,8 @@ def test_logstats_counts_login_events(tmp_path: Path) -> None:
     history = tmp_path / "history.log"
     history.write_text(
         "[time] User 'roman' logged in.\n"
-        "[time] A failed login attempt for user 'guest'.\n"
-        "[time] User 'guest' logged out.\n",
+        "[time] A failed login attempt for user 'natalia'.\n"
+        "[time] User 'natalia' logged out.\n",
         encoding="utf-8",
     )
 
@@ -163,6 +163,8 @@ def temporary_jojo_copy(tmp_path: Path) -> Path:
     app.mkdir()
     shutil.copy2(JOJO_EXE, app / "jojo.exe")
     shutil.copytree(ROOT / "repo", app / "repo")
+    (app / "config").mkdir()
+    shutil.copy2(ROOT / "src" / "jojo" / "config" / "startup.jojo", app / "config" / "startup.jojo")
     (app / "modules" / "installed").mkdir(parents=True)
     (app / "modules" / "cache").mkdir(parents=True)
     return app
@@ -187,15 +189,15 @@ def test_redirection_and_install_permissions_use_temporary_data(tmp_path: Path) 
     app = temporary_jojo_copy(tmp_path)
     output = run_jojo(app, [
         "echo BLOCKED -to denied.txt",
-        "login guest guest",
+        "login natalia 4321",
         "install logstats",
         "echo SAVED -to saved.txt",
     ])
 
     assert "Output redirection requires an active login" in output
     assert "Please login with a user with root/admin rights" in output
-    assert not (app / "jojo" / "denied.txt").exists()
-    assert (app / "jojo" / "saved.txt").read_text(encoding="utf-8").strip() == "SAVED"
+    assert not (app / "denied.txt").exists()
+    assert (app / "saved.txt").read_text(encoding="utf-8").strip() == "SAVED"
     assert not (app / "modules" / "logstats").exists()
 
 
@@ -205,7 +207,7 @@ def test_root_installs_runs_and_uninstalls_python_module(tmp_path: Path) -> None
     history.write_text(
         "[time] User 'custom' logged in.\n"
         "[time] User 'another' logged in.\n"
-        "[time] A failed login attempt for user 'guest'.\n",
+        "[time] A failed login attempt for user 'natalia'.\n",
         encoding="utf-8",
     )
     output = run_jojo(app, [
@@ -243,7 +245,7 @@ def test_python_module_runs_when_python_is_not_on_path(tmp_path: Path) -> None:
 def test_pipes_history_and_manual_pages_work_in_subprocess(tmp_path: Path) -> None:
     app = temporary_jojo_copy(tmp_path)
     output = run_jojo(app, [
-        "login guest guest",
+        "login natalia 4321",
         "echo alpha beta | grep -i BETA",
         "ps | grep -i jojo",
         "echo discarded -to upstream.txt | grep discarded",

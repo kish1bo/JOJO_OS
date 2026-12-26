@@ -1,3 +1,3 @@
-# Optional JOJO startup commands.
-# Do not place account passwords or automatic login commands in this file.
-# Default startup config is intentionally command-free.
+# Local account bootstrap for this installation.
+user add roman 1234 --admin
+user add natalia 4321

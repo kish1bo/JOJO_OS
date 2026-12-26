@@ -35,3 +35,11 @@ __pycache__/
 /jojo/src/downloads/
 /jojo/src/jojo/usr/downloads/
 /jojo/src/jojo/var/
+!/.gitignore
+!/jojo/src/jojo/config/startup.jojo
+/jojo/log/
+/jojo/data/
+/jojo/var/
+/jojo/.pytest_cache/
+/jojo/__pycache__/
+*.tmp
