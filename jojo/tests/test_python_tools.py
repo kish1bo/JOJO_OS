@@ -196,9 +196,42 @@ def test_redirection_and_install_permissions_use_temporary_data(tmp_path: Path) 
 
     assert "Output redirection requires an active login" in output
     assert "Please login with a user with root/admin rights" in output
-    assert not (app / "denied.txt").exists()
-    assert (app / "saved.txt").read_text(encoding="utf-8").strip() == "SAVED"
+    assert not (app / "jojo" / "denied.txt").exists()
+    assert (app / "jojo" / "saved.txt").read_text(encoding="utf-8").strip() == "SAVED"
     assert not (app / "modules" / "logstats").exists()
+
+
+def test_no_preserve_root_separates_regular_and_privileged_access(tmp_path: Path) -> None:
+    app = temporary_jojo_copy(tmp_path)
+
+    regular_output = run_jojo(app, [
+        "login natalia 4321",
+        "cd /",
+        "read ../jojo.exe",
+    ])
+    assert "access denied" in regular_output.lower()
+
+    privileged_output = run_jojo(app, [
+        "login roman 1234",
+        "cd /",
+        "ls",
+    ])
+    assert "jojo.exe" in privileged_output.lower()
+
+
+def test_preserve_root_blocks_root_files_for_all_roles(tmp_path: Path) -> None:
+    app = temporary_jojo_copy(tmp_path)
+    output = run_jojo(app, [
+        "login roman 1234",
+        "jojo --preserve-root",
+        "1234",
+        "cd /",
+        "read ../jojo.exe",
+        "ls",
+    ])
+
+    assert "access denied" in output.lower()
+    assert "jojo.exe" not in output.lower()
 
 
 def test_root_installs_runs_and_uninstalls_python_module(tmp_path: Path) -> None:

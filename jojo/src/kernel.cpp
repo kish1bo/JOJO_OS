@@ -2778,6 +2778,7 @@ void Kernel::cmdProcctl(const Command& cmd) {
 }
 
 bool Kernel::canAccessRootArea() const { //check if user can access root area, which is either admin or has root rights
+    if (preserveRoot) return false;
     return systemState == SystemState::ADMIN || systemState == SystemState::ROOT;
 }
 

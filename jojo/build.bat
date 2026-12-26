@@ -21,6 +21,7 @@ if not exist build\repo mkdir build\repo
 if not exist build\config mkdir build\config
 xcopy /E /I /Y repo build\repo >nul
 copy /Y src\jojo\config\startup.jojo build\config\startup.jojo >nul
+xcopy /E /I /Y src\jojo\bin build\jojo\bin >nul
 
 echo Build complete!
 echo Launch build\jojo.exe to start JOJO OS.

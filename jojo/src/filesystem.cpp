@@ -32,8 +32,7 @@ namespace {
 FileSystem::FileSystem() {
     kernel = nullptr;
     root = detectRoot();
-    // The application directory is the protected root boundary.
-    cage = root;
+    cage = root / "jojo";
 
     fs::create_directories(cage);
 }

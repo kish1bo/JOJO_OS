@@ -23,7 +23,7 @@ __pycache__/
 *.log
 *.jojo
 /jojo/src/jojo/log/
-
+*.jojo_hidden
 /jojo/build/
 /jojo/dist/
 /jojo/modules/installed/
