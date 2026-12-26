@@ -20,6 +20,10 @@ __pycache__/
 *.ilk
 *.exp
 *.txt
+*.log
+*.jojo
+/jojo/src/jojo/log/
+
 /jojo/build/
 /jojo/dist/
 /jojo/modules/installed/

@@ -273,7 +273,7 @@ namespace {
         void log(const std::string& message) {
             if (loggingAccess) {
                 try {
-                        const auto logPath = JojoPaths::applicationDirectory() / "data" / "log" / "history.log";
+                        const auto logPath = JojoPaths::applicationDirectory() / "log" / "history.log";
                         std::filesystem::create_directories(logPath.parent_path());
                         std::ofstream logFile(logPath, std::ios::app);
                     if (logFile.is_open()) {
